@@ -23,11 +23,14 @@ Use numeric prefixes so a filesystem listing preserves reading order. Scale the 
 - the requested outcome and measurable success criteria;
 - scope, non-goals, and constraints;
 - repository-grounded findings that drive the design;
-- key decisions with reasons and rejected alternatives when they matter;
+- selected design and reasons, with a link to `research/decision.md` comparing all three seat proposals and identifying any native-subagent usage-limit replacements;
+- proposal/refinement coverage and the SHA-256 of the final reviewed packet; distinguish later local corrections from that snapshot;
 - the clearest relevant change model, such as target architecture, before/after control or data flow, configuration transition, or dependency transition;
 - risks, assumptions, unresolved decisions, and stop/go gates;
 - a document map with one-line purposes;
 - when external requests exist, their canonical locations, owners, demonstrated/prospective consumers, affected work packages, blocking status, and exact unblock evidence, including any proposed new repository.
+
+Keep deliberation artifacts under `research/`: the shared brief, selection rubric and decision record, per-provider proposals, refinement packets/results, and finding dispositions. They are evidence, not numbered implementation work packages. Link the decision record from the overview; keep the numbered plan readable without replaying transcripts.
 
 ## Application-context record
 

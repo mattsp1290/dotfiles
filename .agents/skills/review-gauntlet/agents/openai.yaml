@@ -1,4 +1,4 @@
 interface:
   display_name: "Review Gauntlet"
-  short_description: "Run two review, fix, commit, and push passes"
-  default_prompt: "Use $review-gauntlet to review, fix, commit, and push this branch through both passes."
+  short_description: "Opus-sized subscription reviews and verified fixes"
+  default_prompt: "Use $review-gauntlet to size the review panel with Opus, harden this branch through subscription CLI reviews, and verify both commit/push checkpoints."

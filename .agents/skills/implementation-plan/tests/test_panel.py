@@ -1,0 +1,206 @@
+"""Behavioral tests with disposable CLI doubles; no subscription requests."""
+import importlib.util
+import json
+import os
+import signal
+import time
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'panel.py'
+spec = importlib.util.spec_from_file_location('panel', SCRIPT)
+panel = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(panel)
+
+FAKE = r'''#!PYTHON
+import json, os, pathlib, sys, time
+seat = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+assert not any(k in os.environ for k in ('ANTHROPIC_API_KEY','OPENAI_API_KEY','CURSOR_API_KEY'))
+if args[-2:] == ['auth','status']:
+ print(json.dumps({'loggedIn':True,'authMethod':'claude.ai'}))
+elif args[-2:] == ['login','status']:
+ print('Logged in using ChatGPT')
+elif args[:1] == ['status']:
+ print(json.dumps({'isAuthenticated':True,'hasAccessToken':True}))
+elif args[-1:] == ['--help']:
+ print('--mode --list-models --print --trust --model --verbose --ask-for-approval --skip-git-repo-check --ignore-user-config --ephemeral --sandbox --json --output-last-message --safe-mode --effort --tools --no-session-persistence --output-format')
+elif args == ['models']:
+ print('grok-4.7-high - Grok')
+else:
+ if os.environ.get('TEST_FAIL_SEAT') == seat:
+  print('quota exhausted', file=sys.stderr); sys.exit(7)
+ if os.environ.get('TEST_SLEEP_SEAT') == seat:
+  if os.environ.get('TEST_STARTED'):
+   pathlib.Path(os.environ['TEST_STARTED']).write_text(str(os.getpid()))
+  time.sleep(30)
+ prompt = args[-1] if seat == 'cursor-agent' else sys.stdin.read()
+ result = 'proposal: ' + prompt
+ if seat == 'codex':
+  target = args[args.index('--output-last-message')+1]
+  pathlib.Path(target).write_text(result)
+  print(json.dumps({'type':'turn.completed'}))
+ elif seat == 'claude':
+  print(json.dumps([{'type':'system','model':'claude-opus-5-5'},
+                    {'type':'result','result':result,
+                     'modelUsage':{'claude-opus-5-5':{},'claude-haiku-5':{}}}]))
+ else:
+  print(json.dumps({'result':result,'model':'grok-4.7-high'}))
+'''
+
+
+class PanelTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        for name in ('claude', 'codex', 'cursor-agent'):
+            path = self.bin / name
+            path.write_text(FAKE.replace('#!PYTHON', '#!' + sys.executable))
+            path.chmod(0o700)
+        self.prompt = self.root / 'packet.md'
+        self.prompt.write_bytes(b'literal `touch NO` $(touch NO) $HOME; preserve this text\r\n')
+        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
+                        ANTHROPIC_API_KEY='sentinel', OPENAI_API_KEY='sentinel',
+                        CURSOR_API_KEY='sentinel')
+
+    def run_cli(self, *args, **env):
+        return subprocess.run([sys.executable, str(SCRIPT), *args],
+                              cwd=self.root, env=dict(self.env, **env),
+                              capture_output=True, text=True, timeout=15)
+
+    def test_three_seats_literal_transport_and_provenance(self):
+        out = self.root / 'results'
+        run = self.run_cli('run', '--prompt', str(self.prompt), '--out', str(out))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        records = json.loads((out / 'manifest.json').read_text())
+        self.assertEqual({r['seat'] for r in records}, set(panel.SEATS))
+        self.assertEqual(len({r['prompt_sha256'] for r in records}), 1)
+        for seat in panel.SEATS:
+            self.assertEqual((out / seat / 'response.md').read_text().strip(),
+                             'proposal: ' + self.prompt.read_text().strip())
+        self.assertFalse((self.root / 'NO').exists())
+        self.assertEqual((out / 'prompt.md').read_bytes(), self.prompt.read_bytes())
+        self.assertEqual(records[0]['prompt_sha256'], panel.hashlib.sha256(self.prompt.read_bytes()).hexdigest())
+        self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+        again = self.run_cli('run', '--prompt', str(self.prompt), '--out', str(out))
+        self.assertNotEqual(again.returncode, 0)
+        self.assertEqual(json.loads((out / 'manifest.json').read_text()), records)
+
+    def test_partial_failure_is_not_success_and_retry_is_isolated(self):
+        out = self.root / 'partial'
+        run = self.run_cli('run', '--prompt', str(self.prompt), '--out', str(out),
+                           TEST_FAIL_SEAT='cursor-agent')
+        self.assertEqual(run.returncode, 1)
+        states = {r['seat']: r['status'] for r in json.loads((out / 'manifest.json').read_text())}
+        self.assertEqual(states, {'opus':'complete','sol':'complete','grok':'failed'})
+        retry = self.root / 'retry'
+        run = self.run_cli('run', '--seat', 'grok', '--prompt', str(self.prompt), '--out', str(retry))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertFalse((retry / 'opus').exists())
+
+    def test_timeout_preserves_failure_evidence(self):
+        out = self.root / 'timeout'
+        run = self.run_cli('run', '--seat', 'grok', '--timeout', '1',
+                           '--prompt', str(self.prompt), '--out', str(out),
+                           TEST_SLEEP_SEAT='cursor-agent')
+        self.assertEqual(run.returncode, 1)
+        meta = json.loads((out / 'grok/metadata.json').read_text())
+        self.assertEqual(meta['exit_code'], 124)
+        self.assertEqual(meta['status'], 'failed')
+
+    def test_wrong_family_and_empty_results_are_rejected(self):
+        with self.assertRaises(ValueError):
+            panel.valid_model('sol', 'auto')
+        with self.assertRaises(ValueError):
+            panel.parse_response('grok', '{"is_error":true}', self.root / 'none')
+        run = self.run_cli('doctor', '--seat', 'sol', '--sol-model', 'opus')
+        self.assertEqual(run.returncode, 1)
+        self.assertIn('family', run.stdout)
+
+    def test_primary_model_cannot_be_masked_by_usage(self):
+        raw = json.dumps({'result':'answer','model':'claude-sonnet-5',
+                          'modelUsage':{'claude-opus-5':{},'claude-sonnet-5':{}}})
+        _, reported, usage = panel.parse_response('opus', raw, self.root / 'none')
+        self.assertEqual(reported, 'claude-sonnet-5')
+        with self.assertRaises(ValueError):
+            panel.verify_reported_model('opus', 'opus', reported, usage)
+        with self.assertRaises(ValueError):
+            panel.verify_reported_model('grok', 'grok-4.7-high', 'grok-4.7-low', [])
+
+    def test_interrupt_stops_child_and_records_failure(self):
+        for interrupt in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=interrupt):
+                out = self.root / ('interrupt-' + str(interrupt))
+                marker = self.root / ('started-' + str(interrupt))
+                proc = subprocess.Popen([sys.executable, str(SCRIPT), 'run', '--seat', 'grok',
+                                         '--prompt', str(self.prompt), '--out', str(out)],
+                                        env=dict(self.env, TEST_SLEEP_SEAT='cursor-agent',
+                                                 TEST_STARTED=str(marker)),
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    deadline = time.monotonic() + 5
+                    while not marker.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(marker.exists(), 'fake model call never started')
+                    proc.send_signal(interrupt)
+                    stdout, stderr = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 1, stdout + stderr)
+                    meta = json.loads((out / 'grok/metadata.json').read_text())
+                    self.assertEqual(meta['status'], 'failed')
+                    self.assertNotEqual(meta['exit_code'], 0)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(marker.read_text()), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+
+    def test_claude_event_array_and_malformed_output(self):
+        raw = json.dumps([{'type':'system','model':'claude-opus-5-5'},
+                          {'type':'result','is_error':False,'result':'useful review',
+                           'modelUsage':{'claude-opus-5-5':{},'claude-haiku-5':{}}}])
+        result, reported, usage = panel.parse_response('opus', raw, self.root / 'none')
+        self.assertEqual(result, 'useful review')
+        self.assertEqual(reported, 'claude-opus-5-5')
+        panel.verify_reported_model('opus', 'opus', reported, usage)
+        for malformed in ('[]', 'null', '"oops"'):
+            with self.assertRaises(ValueError):
+                panel.parse_response('opus', malformed, self.root / 'none')
+
+    def test_cursor_stream_identity_and_result(self):
+        raw = '\n'.join(json.dumps(event) for event in [
+            {'type':'system','subtype':'init','model':'Grok 4.7 256K High'},
+            {'type':'result','is_error':False,'result':'constructive review'}])
+        result, reported, usage = panel.parse_response('grok', raw, self.root / 'none')
+        self.assertEqual(result, 'constructive review')
+        panel.verify_reported_model('grok', 'grok-4.7-high', reported, usage)
+        with self.assertRaises(ValueError):
+            panel.verify_reported_model('grok', 'grok-4.7-low', reported, usage)
+
+    def test_cancellation_prevents_later_launches(self):
+        panel.STOP.set()
+        try:
+            with patch.object(panel.subprocess, 'Popen') as launch:
+                with self.assertRaises(ValueError):
+                    panel.execute(['never-launched'], self.root, self.env, 30)
+                launch.assert_not_called()
+        finally:
+            panel.STOP.clear()
+
+    def test_parent_credentials_are_not_modified(self):
+        with patch.dict(os.environ, {'ANTHROPIC_API_KEY':'sentinel','CLAUDE_CODE_USE_BEDROCK':'1'}):
+            child = panel.child_env()
+            self.assertNotIn('ANTHROPIC_API_KEY', child)
+            self.assertNotIn('CLAUDE_CODE_USE_BEDROCK', child)
+            self.assertEqual(os.environ['ANTHROPIC_API_KEY'], 'sentinel')
+
+
+if __name__ == '__main__':
+    unittest.main()

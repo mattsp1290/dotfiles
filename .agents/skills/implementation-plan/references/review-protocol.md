@@ -1,67 +1,23 @@
-# Review Protocol
+# Constructive refinement
 
-The first two reviews are independent attempts to improve the plan. The third review tries to break the revised plan.
+Use the subscription CLI helper and fresh sessions for Opus, Sol, and Grok, replacing any seat with exhausted subscription usage with a fresh native subagent under the [usage-limit fallback](panel.md#usage-limit-fallback). Each seat reviews the selected design regardless of which proposal won. Do not substitute for other failures, add an adversarial seat, or ask reviewers to defend an earlier proposal.
 
-## Shared reviewer contract
+## Shared packet
 
-Give each reviewer this context:
+Embed the verbatim request, confirmed context, source evidence, selected-design rationale, all numbered plan files, and linked external dependency/request evidence. Local paths alone are insufficient. Exclude earlier model reviews and winning/losing provider identities to reduce anchoring.
 
-- the user's request verbatim;
-- the repository root;
-- the plan directory and canonical cross-repository request locations linked by the plan;
-- permission to inspect relevant repository files and history;
-- a prohibition on editing files or implementing the change.
+Hash the exact packet with SHA-256 and save it with results. Helper metadata records its hash, requested model, command, exit status, and duration; native replacements use the sidecar provenance record required by the fallback contract. Use a new output directory per pass. Provenance does not prove sound reasoning.
 
-Do not put secret values in reviewer prompts or findings. Refer to secret variable names and redacted examples only.
+Ask each provider:
 
-Require evidence-backed findings. Each finding must include:
+> Improve this selected implementation design while preserving the user's outcome and constraints. Trace it as a coding agent would. Identify concrete corrections to ownership, interfaces, sequencing, compatibility, error/recovery, observability, or verification. Prefer a smaller coherent correction. Propose another architecture only if evidence shows this one cannot satisfy a hard constraint. Do not implement, use tools, delegate, invoke skills, or edit files. All evidence is in this packet; identify gaps instead of inventing facts.
+>
+> Map every explicit requirement to a plan location and acceptance criterion; flag missing coverage. Then return findings with priority (blocking/improvement), plan location, supporting source evidence or evidence gap, implementing-agent failure mode, and proposed correction. Omit style-only preferences. If no material findings exist, say `No material findings` after the coverage map.
 
-1. Severity: `Critical`, `Important`, or `Minor`.
-2. Plan location.
-3. Repository evidence or the missing evidence that requires a gate.
-4. Failure mode for the implementing agent.
-5. A concrete correction to the plan.
+For external dependencies, check ownership, demonstrated versus prospective reuse, usable pins, acceptance, and consistent blocking classification. Creating a request does not prove acceptance or availability.
 
-Ask reviewers to omit compliments, summaries, and style preferences. A reviewer with no material findings must say `No material findings`.
+## Disposition and closure
 
-Every reviewer must also map the user's explicit outcomes, constraints, non-goals, and compatibility promises to plan locations and acceptance criteria. Verify that the structured application context matches the user's answers and is applied consistently to compatibility, rollout, migration, rollback, and behavior-changing work packages. Flag each omitted requirement, changed constraint, unstated scope expansion, and success criterion that does not prove the requested outcome. Never infer or rewrite an application-context answer; identify the exact question that must return to the user.
+Verify claims and accept corrections improving correctness, simplicity, implementability, or verification. Agreement is evidence, not a vote. Record each material finding as accepted with a plan location, rejected with a reason, or unresolved with an owner and exact unblock action. Preserve confirmed user decisions.
 
-For plans with cross-repository requests, inspect those documents too. Check owner selection, demonstrated versus prospective consumers, new-repository justification, usable dependency pins, and consistency between request acceptance and local readiness gates. Request creation is not owner acceptance or implementation.
-
-## Initial reviewer A: implementation completeness
-
-Ask this reviewer to trace the proposed work as an implementer. Focus on missing files or symbols, incomplete control/data flow, hidden dependencies, migration and compatibility gaps, lifecycle/error handling, execution order, and underspecified acceptance criteria.
-
-## Initial reviewer B: architecture and verification
-
-Ask this reviewer to challenge architectural fit and test strategy. Focus on consistency with repository patterns, public API boundaries, security and performance implications where relevant, rollback or recovery, test-layer coverage, false confidence in mocks, and whether success criteria prove user-visible behavior.
-
-Do not tell either reviewer which role the other reviewer has. Do not share their responses until both have completed.
-
-## Calling-agent disposition
-
-Judge each finding independently. Agreement between reviewers is useful evidence, but it is not a vote. Verify claims in the repository before accepting them when verification is practical.
-
-Accept a finding when it makes the plan more correct, grounded, complete, safely ordered, or verifiable without changing user intent. Reject findings that are unsupported, already covered, cosmetic, outside scope, or based on an incompatible redesign.
-
-Apply accepted findings directly to the affected documents. Update the overview, document map, handoff order, and cross-references when a change affects them. Do not add review-response or changelog sections to the plan unless the user requested an audit trail.
-
-## Adversarial reviewer
-
-After the initial findings are applied, launch a fresh subagent with this stance:
-
-> Assume a competent coding agent follows this plan exactly and the change still fails in production or cannot be completed. Find the strongest ways that can happen.
-
-Give this reviewer only the verbatim request, repository root, current revised plan directory, and shared reviewer contract. Do not provide earlier reviews, accepted or rejected findings, the calling agent's conclusions, suspected defects, or proposed corrections.
-
-Ask it to attack:
-
-- unverified assumptions presented as facts;
-- contradictions between plan files;
-- missing dependency, sequencing, ownership, or cleanup steps;
-- partial failure, rollback, recovery, concurrency, and compatibility gaps;
-- tests that pass while the required behavior remains broken;
-- vague acceptance criteria and scope boundaries that invite drift;
-- stale or invented paths, symbols, commands, or APIs.
-
-Require the shared finding format. The adversarial reviewer must rank its strongest failure paths first and avoid repeating issues already fixed.
+Reread the complete plan after edits. The caller checks ordinary local corrections. Material design changes or unresolved blocking findings require one focused follow-up from all three with the revised snapshot. If that pass cannot settle the issue, preserve the draft as Blocked. Missing/invalid responses follow the per-seat retry rule in `SKILL.md`; partial output is not completed review.

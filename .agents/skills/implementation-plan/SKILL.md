@@ -1,75 +1,59 @@
 ---
 name: implementation-plan
-description: Create a repository-grounded, multi-file implementation plan with explicit operating-context decisions, then improve it through two independent reviews and one adversarial review. Use for changes that need detailed technical planning before implementation. Do not use when the user asks to implement immediately or only needs a short checklist.
+description: Create a repository-grounded implementation plan by comparing independent Opus, Sol, and Grok proposals through the Claude, Codex, and Cursor subscription CLIs, then selecting and refining one design. Use for substantial changes needing planning before implementation, not immediate implementation or a short checklist.
 ---
 
 # Implementation Plan
 
-Create an implementation specification under the current repository. Planning is the deliverable. Do not implement the change unless the user separately asks for implementation.
+Produce a plan another coding agent can execute. Keep the `$implementation-plan` entry point and numbered plan format for `$plan-pr-loop`. Planning does not authorize implementation, publication, or provisioning.
 
-## Establish the planning target
+The workflow is **ground → propose three approaches → select a base → refine → verify**. The caller owns research, selection, and all final edits. By default, obtain Opus through `claude`, Sol through `codex`, and Grok through the Cursor CLI, even when the caller is one of those agents. If a CLI explicitly reports exhausted subscription usage, replace that seat with a fresh native subagent of the calling agent, following the [usage-limit fallback](references/panel.md#usage-limit-fallback). Use existing subscription logins; never switch to API billing or silently substitute a model.
 
-1. Resolve the repository root with `git rev-parse --show-toplevel` from the invocation directory. If that command fails, stop and ask the user to invoke the skill inside a repository.
-2. Read every applicable `AGENTS.md` and the repository's contributor guidance.
-3. Derive a short plan name from the requested change. Normalize both derived and user-provided names to lowercase kebab-case. The result must be one non-empty path segment that matches `^[a-z0-9]+(?:-[a-z0-9]+)*$`.
-4. Set the local plan output directory to `<repo-root>/.agents/plans/<plan-name>/`. Resolve the destination before writing and verify that it is a direct child of `<repo-root>/.agents/plans/`. Reject path traversal, nested names, absolute names, and symlink escapes.
-5. If that directory contains files, preserve them unless the user explicitly asked to revise that plan. Ask before replacing an existing plan whose relationship to the request is unclear.
+This adapts pstack's [arena](https://github.com/cursor/plugins/tree/main/pstack/skills/arena), [architect](https://github.com/cursor/plugins/tree/main/pstack/skills/architect), and engineering principles. It is self-contained: no plugin or harness-specific tools required. Read [references/panel.md](references/panel.md) for CLI mechanics and prompt contracts.
 
-## Research before writing
+## 1. Ground the decision
 
-Inspect the code, tests, build configuration, documentation, version-control state, and nearby patterns that materially affect the change. Follow important call paths and interfaces far enough to distinguish repository facts from assumptions.
+- Resolve the invocation's repository root and applicable `AGENTS.md`, contributor guidance, issue tracking, dirty files, and relevant code/test/build paths. Follow actual call paths and verify existing symbols. Label proposed symbols explicitly.
+- Normalize the plan name to one lowercase kebab-case segment. Resolve `<repo>/.agents/plans/<name>/` and reject traversal or symlink escapes outside the repository. Preserve an existing plan unless this request clearly revises it. Keep unrelated edits intact.
+- Capture requested outcomes, constraints, non-goals, revision, affected areas, and observable acceptance criteria. Distinguish facts, assumptions, and unresolved decisions. Research authoritative sources when external contracts or current behavior matter.
+- Read [references/plan-format.md](references/plan-format.md). Reuse application-context answers already supplied for this target. Otherwise ask together for the booleans `has_active_users` and `backward_compatibility_required`, and the feature-flag policy (`appropriate`, `not-appropriate`, `decide-per-pr`; `not-applicable` only when both booleans are false). Continue independent research while awaiting answers. Never invent confirmation: unanswered required fields block **Ready**, not useful draft work.
+- Write `research/brief.md`: the request, known context answers, the commit plus a hash/inventory of relevant dirty and untracked content, a concise repository map, source excerpts with repository-relative paths and line numbers, contracts, relevant tests, constraints, and evidence gaps. Include applicable instructions needed by the panel. Redact secrets and omit credential-bearing files. All seats receive the same packet; they do not need direct repository access. Refresh it if material facts change.
+- Before seeing proposals, define 3–6 task-specific selection criteria and hard constraints in `research/decision.md`. Prefer clear ownership and types, fewer layers and moving parts, the smallest coherent change, and tests proving user behavior. Avoid speculative platforms and unnecessary compatibility layers.
 
-Never copy secret values from environment files, configuration, logs, command output, or history into the plan or a subagent message. Refer to variable names and redacted examples only. Inspect secret-bearing files only when the task requires it. Treat a discovered live credential as a separate security issue, not as plan evidence.
+## 2. Obtain three independent proposals
 
-Resolve reasonable questions from the repository. Infer and report the change type and affected areas from the request and repository; do not make the user classify them. Ask for relevant documentation only when the request and repository do not identify an authoritative source and that omission could change the design. Ask how success will be judged when the requested outcome is not already measurable. Ask about additional constraints only when deployment, migration, rollout, security, performance, or another repository-specific concern materially affects the plan.
+Read [references/panel.md](references/panel.md). Run the helper's `doctor` before launching models. Use the documented native-subagent fallback for confirmed usage exhaustion; resolve other CLI/auth/model failures without substituting another provider. The helper locates CLIs on PATH; it does not install them or change login/configuration state.
 
-## Confirm operating context
+Create one proposal prompt from the shared brief and contract. Run fresh sessions concurrently when possible. Store each invocation under a new `research/proposals/<attempt>/` directory using the helper. Each seat proposes **one complete implementation approach**, with tradeoffs, evidence, data ownership/interfaces, ordered work, and verification. They do not see each other's output or the caller's preferred design. No seat implements code, edits the plan, invokes this skill recursively, or delegates again.
 
-Before detailed plan writing, ask the user these questions and wait for explicit answers. Ask them together in one concise message unless a prior answer makes a follow-up clearer.
+Read every successful proposal end to end. Three model labels do not prove three designs. Compare ownership, boundaries, data flow, migration, and execution strategy. If approaches are materially identical, record convergence and request a different viable approach from converging seats, naming a concrete unresolved design axis without sharing other proposals. Do not manufacture a bad alternative. After one bounded divergence pass, record unavoidable convergence: require three usable seat proposals, including any documented usage-limit replacements, but never claim three distinct designs if the problem admits fewer.
 
-1. Does the application, service, library, or tool currently have active users or external consumers?
-2. Must this change preserve backward compatibility for existing users or consumers, including APIs, stored data, configuration, and established workflows?
-3. If either answer is yes, are feature flags appropriate for relevant behavior changes: `appropriate`, `not-appropriate`, or `decide-per-pr`?
+For confirmed usage exhaustion, use the native-subagent fallback immediately instead of retrying the exhausted CLI. For other missing, empty, wrong-model, or unusable responses, retry only that seat once after correcting a concrete problem. Preserve partial artifacts and give the exact recovery action if it still fails. A draft with missing seats remains `Status: Blocked`; self-review or a silent dropout cannot make it Ready.
 
-Do not infer these answers from repository evidence. If both first answers are no, record feature flags as `not-applicable`. If the user cannot answer either of the first two questions, treat the decision as blocking. If `decide-per-pr` is selected, identify the work packages that can change behavior and require a human decision before each corresponding PR is implemented.
+## 3. Select and improve one design
 
-Record the answers in the exact `application_context` structure in [references/plan-format.md](references/plan-format.md). Preserve the user's answers through review; a reviewer finding may trigger a new user question but must never silently alter them. Use the answers to define compatibility, rollout, migration, and rollback requirements throughout the plan.
+Before scoring, verify the packet still reflects current source facts and user answers. If late or corrected context changes a hard constraint, selection criterion, compatibility requirement, or rollout policy, refresh the brief and regenerate **all three** proposals in new output directories. Mark the earlier proposals superseded. If a base was already selected, reopen selection; never refine a design chosen against stale constraints.
 
-Classify every remaining question as blocking or non-blocking. Resolve blocking questions before calling the plan implementation-ready. If a blocking decision cannot be resolved, mark the plan `blocked` and record the decision owner and exact unblock action.
+Score each viable approach against the predeclared criteria with evidence, not model reputation, verbosity, or majority vote. Check hard constraints first. Choose the base a maintainer can extend with the least hidden state and fewest special cases. Use simplicity to break a genuine tie.
 
-Read [references/plan-format.md](references/plan-format.md), then write the complete plan as a numerically ordered series of Markdown files. Use repository-relative paths for repository content. Do not use checkout-specific absolute paths. Identify external locations with documented environment variables or platform-neutral identifiers and state how the implementer resolves them. Do not create implementation artifacts. Cross-repository request documents are an allowed planning output outside the plan directory under the workflow below.
+Record the base, rejected alternatives and reasons, useful ideas adopted, convergence, and unresolved tradeoffs in `research/decision.md`. Graft only ideas fitting the chosen ownership and interfaces; do not average incompatible architectures. Ask the user only when selection requires a product choice, changes an explicit constraint, or commits to a material tradeoff evidence cannot settle. Otherwise choose and proceed.
 
-## Reusable capabilities and cross-repository requests
+Where a cheap experiment can settle a disputed fact, run an isolated disposable probe and record its result. Do not add production implementation during planning. If a necessary experiment is unauthorized or unavailable, retain the assumption and a concrete validation gate.
 
-When research reveals a capability useful to other projects, read [references/cross-repository-requests.md](references/cross-repository-requests.md). Inspect likely owners and consumers before deciding whether it belongs in the local application, an existing shared repository, or a proposed new repository. Go, Flutter, and Eino integration are examples of reusable boundaries, not a requirement to extract every integration.
+Write the numbered plan using [references/plan-format.md](references/plan-format.md): overview, cohesive implementation work files, and execution handoff. Specify types and boundaries before downstream logic. Sequence independently verifiable units. Include compatibility, migration, error/recovery, telemetry, rollout, and rollback as relevant to the target and confirmed context. Name exact commands and observable acceptance conditions. For cross-repository dependencies, read [references/cross-repository-requests.md](references/cross-repository-requests.md).
 
-Write concrete requests under `~/.agents/projects/<target-repo>/requests/`, following nearby request formats. A target may be a proposed new repository; clearly request its creation and define its responsibility without creating the repository during planning. Link requests from the plan, classify their effect on implementation readiness, and include them in every required review. Request creation alone does not establish owner acceptance or a usable dependency.
+## 4. Refine constructively
 
-## Review and revise
+Read [references/review-protocol.md](references/review-protocol.md). Give **all three seats fresh sessions** with the same selected-plan snapshot, request, and source evidence. Use each provider’s CLI unless its usage is exhausted, in which case use a fresh native subagent under the same fallback rule. Ask how to make the selected design executable and verifiable, preserving coherent architecture. Use constructive refinement rather than an adversarial persona or another competition.
 
-Read [references/review-protocol.md](references/review-protocol.md). Use subagents for the required reviews. The calling agent owns every plan edit and must not delegate final judgment.
+Record findings and dispositions under `research/refinement/`. Verify claims in the repository before accepting them. Fold corrections into affected documents; explain material rejections in the disposition record. Recheck changed boundaries and acceptance criteria. If a correction materially changes the design or leaves a blocking finding unresolved, send the revised snapshot to all three for one focused follow-up. After that pass, unresolved material issues leave the plan Blocked with owners and unblock actions; do not loop indefinitely or declare perfection.
 
-1. After the initial plan is complete, launch two independent reviewer subagents. Launch them concurrently when the harness permits it.
-2. Give both reviewers the user request, repository root, and plan directory. Do not give either reviewer the other review, suspected problems, or proposed answers.
-3. Tell reviewers to inspect the repository and return findings only. They must not edit the plan or implementation.
-4. Evaluate every finding against the request and repository evidence. Apply the findings that improve correctness, completeness, sequencing, testability, or implementability. Reject unsupported, duplicative, scope-expanding, or purely stylistic findings.
-5. After those edits are complete, launch a new subagent for an adversarial review. Do not reuse either initial reviewer for this pass. Give it only the verbatim request, repository root, current revised plan directory, and review contract. Withhold the earlier reviews, dispositions, suspected defects, and proposed corrections.
-6. Evaluate and apply the adversarial findings with the same standard. Edit the relevant plan sections instead of appending a review transcript.
-7. Re-read the full plan after the last edit. Remove contradictions, stale cross-references, duplicate requirements, and obsolete assumptions introduced by revision.
+## 5. Verify and deliver
 
-A review is complete only when its designated subagent inspected the required artifacts and returned valid findings or the exact no-findings response. If a reviewer aborts, times out, cannot inspect the repository, or returns unusable output, retry that stage once with a fresh subagent. If the harness cannot create a required subagent or the retry fails, preserve the current plan, stop, and tell the user which review stage did not complete. Do not silently replace independent review with self-review.
+- Every explicit outcome maps to a work package and observable acceptance criterion.
+- Existing paths, symbols, claims, links, and dependencies resolve. Proposed paths name an existing parent or insertion point.
+- Overview, decisions, work order, contracts, and handoff agree after refinement. The overview links the decision record and identifies the final plan snapshot reviewed.
+- All three seats completed proposals and refinements through their CLIs or documented native-subagent replacements; material findings have evidence-backed dispositions. Distinguish proposed verification from experiments actually run.
+- A Ready overview has valid user-confirmed `application_context`, no blockers, and concrete integration gates. Otherwise use `Status: Blocked` with exact recovery actions. Preserve the application-context digest contract for `$plan-pr-loop`.
 
-## Deliver
-
-Confirm that:
-
-- the plan contains at least an overview, one implementation work file, and an execution handoff;
-- a ready plan's overview contains valid, user-confirmed `application_context`, while a blocked plan names any missing context answer and owner;
-- all document-map links and references to existing repository files resolve; external requests resolve at their documented locations and state their owners, consumers, and blocking status;
-- every proposed file or symbol is labeled `new` or `proposed` and names an existing parent path or insertion point;
-- dependencies and work packages have an unambiguous order;
-- each work package has concrete verification and acceptance criteria;
-- facts, assumptions, decisions, open questions, and out-of-scope work are distinct;
-- the plan does not claim that implementation work occurred.
-
-Read [references/summary-style.md](references/summary-style.md), then summarize the finished plan for the user. Link the overview and state the first implementation action. If a blocking decision remains, describe the plan as blocked and state the exact unblock action instead.
+Use [references/summary-style.md](references/summary-style.md) to report the chosen design, why it won, useful adopted ideas, review coverage, blockers, and first implementation action. Do not claim implementation occurred.
