@@ -119,3 +119,8 @@ bindkey "^[OA" history-beginning-search-backward-end
 bindkey "^[[B" history-beginning-search-forward-end
 bindkey "^[OB" history-beginning-search-forward-end
 # END ZSH BLOCK
+
+# Unity CLI
+if [ -f "$HOME/.unity/env" ]; then
+  . "$HOME/.unity/env"
+fi
