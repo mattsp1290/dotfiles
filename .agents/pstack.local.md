@@ -64,12 +64,10 @@ Edit files under `.agents/pstack/` and commit the changes in this repo.
 Keep host-specific installation code in `scripts/setup-agent-tools.sh`.
 Preserve the upstream license.
 
-This import contains 199 files and 57 core skills from `cursor/plugins`
-version 0.15.31, commit `e7fb9647db242b96206978d56e8aff4a68718088`.
-The unmodified subtree has Git tree
-`90127ceeb9778cddf67f685d4f3c0356625fa153`.
-`pstack.upstream.json` records the file hashes, modes, and discovery links.
-The three Benny automation skills remain in the plugin source and are not
+`pstack.upstream.json` records the imported `cursor/plugins` version, revision,
+subtree, file hashes, modes, and core discovery links. It describes pristine
+upstream even when the local tree contains customizations.
+Benny automation skills remain in the plugin source and are not
 global discovery links.
 
 To check the imported tree and core skill count after staging, run:
@@ -79,6 +77,26 @@ git write-tree --prefix=.agents/pstack/
 find .agents/pstack/skills -name SKILL.md | wc -l
 ```
 
-Before importing a newer upstream version, review its diff against the pinned
-commit. Merge local customizations and update `pstack.upstream.json` in the
-same change. Setup does not update pstack automatically.
+## Update pstack
+
+Invoke `$update-pstack` to fetch current upstream and merge it with the local
+tree. Ask for a preview to inspect an update without applying it. The skill
+stages all changes before touching the live tree and interviews you about
+conflicting edits, discovery links, and concrete workflow preferences.
+Clean changes proceed without an extra confirmation.
+
+The updater preserves local-only files, generated dependencies, model settings,
+and unrelated skills. It advances `pstack.upstream.json` from pristine upstream
+and keeps local resolutions visible to subsequent updates. Accepted discovery
+choices persist independently of completed-session cleanup.
+
+Sessions and recovery journals live under `$HOME/.local/state/update-pstack/`,
+outside the checkout. If an update stops, inspect its status and follow
+[the session contract](skills/update-pstack/references/session-contract.md).
+Rollback restores journaled changes only while their current state still
+matches the applied result. It preserves later edits and reports a conflict
+instead of overwriting them.
+
+Start a new agent session after adding or removing skills so discovery refreshes.
+Setup does not update pstack automatically. The updater neither commits nor
+pushes changes and does not manage native Cursor plugin installations.
