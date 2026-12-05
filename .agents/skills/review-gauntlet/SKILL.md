@@ -10,7 +10,7 @@ description: >-
 
 The calling agent is the lead. An **Opus planning agent** first sizes the panel;
 reviewers then use **Opus via `claude`**, **Sol via `codex`**, and **Grok via
-`cursor agent`**, through the user's subscriptions. A native subagent or API
+`grok`**, through the user's subscriptions. A native subagent or API
 client cannot normally substitute for a selected CLI seat; exhausted usage
 limits permit the native-subagent fallback below. The lead reproduces findings,
 judges them, fixes root causes, and verifies the result.
@@ -44,15 +44,22 @@ log users in. Check subscription logins with:
 python3 ~/.agents/skills/review-gauntlet/scripts/review_panel.py doctor --seats opus
 ```
 
-Defaults: Opus, `gpt-6.2-sol`, and `grok-4.7-high`. If a slug becomes unavailable,
+Defaults: Opus, `gpt-6.2-sol`, and `grok-4.7` with `--reasoning-effort high`.
+If a slug becomes unavailable,
 inspect the CLI's model catalog and explicitly choose an available model of the
 same family with the runner's model flags. Never silently use Auto or another
 family. Record requested models and returned model metadata where available;
 a requested slug alone does not prove the actual serving model.
 
+For local Grok setup use `grok login --device-auth`. The runner verifies
+access-token login with `grok whoami --format json`. It follows the official
+[headless mode reference](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md).
+Native JSON uses `text`, `stopReason`, and `modelUsage`. Only
+`stopReason: end_turn` is complete.
+
 ## Exhausted usage limits
 
-If Claude, Codex, or Cursor explicitly reports an exhausted usage allowance,
+If Claude, Codex, or Grok explicitly reports an exhausted usage allowance,
 the lead must replace that CLI call with a fresh native subagent of the calling
 agent. This also applies to the Opus planning call. Preserve the quota/reset
 message and skip retries that cannot succeed until the allowance resets.
@@ -164,7 +171,10 @@ results; SIGKILL cannot be handled. Per-seat timeouts also kill descendants.
 Termination covers the CLI's process group; a descendant that deliberately
 detaches may survive, but cannot hold the runner's output drain open indefinitely.
 Allow the host process more time than `--timeout` plus the 30-second auth check.
-Cursor trust is granted only to the new runner-created artifact directory.
+Grok receives the packet through `--prompt-file`. The runner removes built-in
+tools, denies MCP tools, and disables subagents, web search, and memory. It sets
+`dontAsk` permissions and enables Grok's sandbox. Grok needs no workspace trust
+grant. It may persist session transcripts in its own local store.
 
 ## Prove, fix, and checkpoint
 

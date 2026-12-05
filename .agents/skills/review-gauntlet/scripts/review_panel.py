@@ -16,7 +16,7 @@ import threading
 
 
 SEATS = ("opus", "sol", "grok")
-DEFAULT_MODELS = {"opus": "opus", "sol": "gpt-6.2-sol", "grok": "grok-4.7-high"}
+DEFAULT_MODELS = {"opus": "opus", "sol": "gpt-6.2-sol", "grok": "grok-4.7"}
 CHILDREN = set()
 CHILD_LOCK = threading.RLock()
 CANCELLED = threading.Event()
@@ -52,6 +52,8 @@ def subscription_env():
         "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE",
         "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_THREAD_ID",
         "CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_API_ENDPOINT",
+        "GROK_API_KEY", "GROK_AUTH_TOKEN", "GROK_API_ENDPOINT", "GROK_BASE_URL",
+        "XAI_API_KEY", "XAI_BASE_URL", "XAI_API_BASE_URL",
     ):
         env.pop(key, None)
     return env
@@ -107,9 +109,9 @@ def execute(command, cwd, timeout, stdin=None):
 def check_auth(seat):
     commands = {"opus": ["claude", "auth", "status"],
                 "sol": ["codex", "login", "status"],
-                "grok": ["cursor", "agent", "status"]}
+                "grok": ["grok", "whoami", "--format", "json"]}
     login = {"opus": "claude auth login", "sol": "codex login",
-             "grok": "cursor agent login"}
+             "grok": "grok login --device-auth"}
     with tempfile.TemporaryDirectory(prefix="gauntlet-auth-") as cwd:
         code, stdout, stderr = execute(commands[seat], cwd, 30)
     result = stdout + stderr
@@ -121,7 +123,10 @@ def check_auth(seat):
     elif seat == "sol":
         ok = "logged in using chatgpt" in result.lower()
     else:
-        ok = "logged in as" in result.lower() and "not logged in" not in result.lower()
+        auth = json.loads(stdout)
+        if not isinstance(auth, dict):
+            raise ValueError("grok: invalid authentication response")
+        ok = auth.get("isAuthenticated") is True and auth.get("hasAccessToken") is True
     if code or not ok:
         raise ValueError(f"{seat}: subscription login required; run `{login[seat]}`")
     return {"seat": seat, "auth": "subscription", "status": "ready"}
@@ -130,7 +135,7 @@ def check_auth(seat):
 def validate_model(seat, model):
     patterns = {"opus": r"(?:opus|claude-opus-[a-z0-9.-]+)",
                 "sol": r"gpt-[0-9.]+-sol(?:-[a-z0-9-]+)?",
-                "grok": r"(?:cursor-)?grok-[0-9.]+(?:-[a-z0-9-]+)?"}
+                "grok": r"grok-[0-9.]+(?:-[a-z0-9-]+)?"}
     if not re.fullmatch(patterns[seat], model):
         raise ValueError(f"{seat}: {model!r} is not an explicit model of the required family")
 
@@ -147,11 +152,10 @@ def command_for(seat, model, work):
                 "--skip-git-repo-check", "-c", 'forced_login_method="chatgpt"',
                 "-c", 'model_reasoning_effort="high"',
                 "--output-last-message", str(work / "answer.txt"), "-"]
-    # Cursor's prompt is a short argv value: packet size cannot hit ARG_MAX.
-    return ["cursor", "agent", "--print", "--trust", "--mode", "ask", "--sandbox", "enabled",
-            "--model", model, "--output-format", "json",
-            "Read request.txt in the current directory and follow its review contract. "
-            "Do not read any other file or use any other tool. Return the requested JSON."]
+    return ["grok", "--prompt-file", str(work / "request.txt"), "--output-format", "json",
+            "--model", model, "--reasoning-effort", "high", "--tools", "",
+            "--deny", "MCPTool", "--permission-mode", "dontAsk", "--sandbox", "enabled",
+            "--no-subagents", "--no-memory", "--disable-web-search"]
 
 
 def decode_json(text):
@@ -164,7 +168,7 @@ def decode_json(text):
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        # Cursor concatenates pre-tool commentary and its final answer.
+        # A model may prepend commentary to its final answer.
         # Accept only a complete JSON object at the end, never a mid-text snippet.
         decoder = json.JSONDecoder()
         for match in re.finditer(r"\{", text):
@@ -230,9 +234,14 @@ def review(seat, model, request, out, timeout, kind, request_id):
             envelope = json.loads(stdout)
             if not isinstance(envelope, dict):
                 raise ValueError("CLI envelope must be an object")
-            if envelope.get("is_error") or envelope.get("type") != "result":
-                raise ValueError("CLI returned an error or non-result envelope")
-            answer = envelope["result"]
+            if seat == "grok":
+                if envelope.get("stopReason") != "end_turn" or envelope.get("type") == "error":
+                    raise ValueError("Grok returned an error or incomplete response")
+                answer = envelope["text"]
+            else:
+                if envelope.get("is_error") or envelope.get("type") != "result":
+                    raise ValueError("CLI returned an error or non-result envelope")
+                answer = envelope["result"]
             result["returned_model_metadata"] = envelope.get("modelUsage", envelope.get("model"))
         report = decode_json(answer)
         validate_report(report, kind)
