@@ -1,13 +1,13 @@
 ---
 name: implementation-plan
-description: Create a repository-grounded implementation plan by comparing independent Opus, Sol, and Grok proposals through the Claude, Codex, and Cursor subscription CLIs, then selecting and refining one design. Use for substantial changes needing planning before implementation, not immediate implementation or a short checklist.
+description: Create a repository-grounded implementation plan by comparing independent Opus, Sol, and Grok proposals through the Claude, Codex, and Grok subscription CLIs, then selecting and refining one design. Use for substantial changes needing planning before implementation, not immediate implementation or a short checklist.
 ---
 
 # Implementation Plan
 
 Produce a plan another coding agent can execute. Keep the `$implementation-plan` entry point and numbered plan format for `$plan-pr-loop`. Planning does not authorize implementation, publication, or provisioning.
 
-The workflow is **ground → propose three approaches → select a base → refine → verify**. The caller owns research, selection, and all final edits. By default, obtain Opus through `claude`, Sol through `codex`, and Grok through the Cursor CLI, even when the caller is one of those agents. If a CLI explicitly reports exhausted subscription usage, replace that seat with a fresh native subagent of the calling agent, following the [usage-limit fallback](references/panel.md#usage-limit-fallback). Use existing subscription logins; never switch to API billing or silently substitute a model.
+The workflow is **ground → propose three approaches → select a base → refine → verify**. The caller owns research, selection, and all final edits. By default, obtain Opus through `claude`, Sol through `codex`, and Grok through the Grok CLI, even when the caller is one of those agents. If a CLI explicitly reports exhausted subscription usage, replace that seat with a fresh native subagent of the calling agent, following the [usage-limit fallback](references/panel.md#usage-limit-fallback). Use existing subscription logins; never switch to API billing or silently substitute a model.
 
 This adapts pstack's [arena](https://github.com/cursor/plugins/tree/main/pstack/skills/arena), [architect](https://github.com/cursor/plugins/tree/main/pstack/skills/architect), and engineering principles. It is self-contained: no plugin or harness-specific tools required. Read [references/panel.md](references/panel.md) for CLI mechanics and prompt contracts.
 

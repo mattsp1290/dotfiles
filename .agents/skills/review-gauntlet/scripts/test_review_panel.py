@@ -20,13 +20,13 @@ import review_panel as panel
 FAKE_CLI = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
-seat = {"claude":"opus", "codex":"sol", "cursor":"grok"}[pathlib.Path(sys.argv[0]).name]
-assert not any(k in os.environ for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CURSOR_API_KEY", "CLAUDECODE"))
-if "status" in args:
+seat = {"claude":"opus", "codex":"sol", "grok":"grok"}[pathlib.Path(sys.argv[0]).name]
+assert not any(k in os.environ for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CURSOR_API_KEY", "GROK_API_KEY", "XAI_API_KEY", "XAI_BASE_URL", "CLAUDECODE"))
+if "status" in args or args == ["whoami", "--format", "json"]:
     if os.getenv("FAKE_AUTH_FAIL") == seat:
-        print("Not logged in"); sys.exit(1)
+        print(json.dumps({"isAuthenticated":False})); sys.exit(1)
     print(json.dumps({"loggedIn":True, "authMethod":"claude.ai"}) if seat == "opus" else
-          "Logged in using ChatGPT" if seat == "sol" else "Logged in as test@example.invalid")
+          "Logged in using ChatGPT" if seat == "sol" else json.dumps({"isAuthenticated":True, "hasAccessToken":not bool(os.getenv("FAKE_API_AUTH"))}))
     sys.exit(0)
 if os.getenv("FAKE_FAIL") == seat:
     print("intentional failure", file=sys.stderr); sys.exit(7)
@@ -35,7 +35,7 @@ if os.getenv("FAKE_SLEEP") == seat:
     pathlib.Path(os.environ["FAKE_STARTED"]).touch()
     print("diagnostic before timeout", file=sys.stderr, flush=True)
     time.sleep(30)
-request = pathlib.Path("request.txt").read_text() if seat == "grok" else sys.stdin.read()
+request = pathlib.Path(args[args.index("--prompt-file")+1]).read_text() if seat == "grok" else sys.stdin.read()
 if "You are the Opus review planner" in request:
     report = {"correctness":["sol"], "maintainability":["grok"], "rationale":"Local change", "escalation_triggers":[]}
 else:
@@ -52,9 +52,18 @@ if seat == "sol":
     print(answer)
 else:
     if seat == "opus": assert args[args.index("--tools")+1] == ""
-    if seat == "grok": assert args[args.index("--mode")+1] == "ask"
+    if seat == "grok":
+        assert args[args.index("--tools")+1] == ""
+        assert args[args.index("--permission-mode")+1] == "dontAsk"
+        assert args[args.index("--deny")+1] == "MCPTool"
+        assert args[args.index("--reasoning-effort")+1] == "high"
+        assert "--no-subagents" in args and "--no-memory" in args and "--disable-web-search" in args
     shape = os.getenv("FAKE_SHAPE")
-    print(json.dumps([] if shape == "list" else {"type":"result", "is_error":os.getenv("FAKE_ERROR") == seat, "result":[] if shape == "result-list" else answer}))
+    envelope = ({"text":[] if shape == "result-list" else answer,
+                 "stopReason":os.getenv("FAKE_STOP_REASON", "end_turn"), "modelUsage":{"grok-4.7":{}}} if seat == "grok" else
+                {"type":"result", "is_error":os.getenv("FAKE_ERROR") == seat, "result":[] if shape == "result-list" else answer})
+    if seat == "grok" and os.getenv("FAKE_ERROR") == seat: envelope = {"type":"error", "message":"failed"}
+    print(json.dumps([] if shape == "list" else envelope))
 '''
 
 
@@ -65,7 +74,7 @@ class RunnerTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         fakebin = self.root / "bin"
         fakebin.mkdir()
-        for name in ("claude", "codex", "cursor"):
+        for name in ("claude", "codex", "grok"):
             path = fakebin / name
             path.write_text(FAKE_CLI)
             path.chmod(0o755)
@@ -74,7 +83,8 @@ class RunnerTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {
             "PATH": str(fakebin) + os.pathsep + os.environ["PATH"],
             "ANTHROPIC_API_KEY": "fake", "OPENAI_API_KEY": "fake",
-            "CURSOR_API_KEY": "fake", "CLAUDECODE": "fake"})
+            "CURSOR_API_KEY": "fake", "GROK_API_KEY": "fake", "XAI_API_KEY": "fake",
+            "XAI_BASE_URL": "fake", "CLAUDECODE": "fake"})
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -123,7 +133,13 @@ class RunnerTests(unittest.TestCase):
         with patch.dict(os.environ, {"FAKE_AUTH_FAIL": "grok"}):
             code, manifest = self.invoke(extra=("--seats", "grok"))
         self.assertEqual(code, 1)
-        self.assertIn("cursor agent login", manifest["seats"][0]["error"])
+        self.assertIn("grok login", manifest["seats"][0]["error"])
+        self.assertNotIn("command", manifest["seats"][0])
+
+    def test_grok_api_auth_cannot_replace_subscription(self):
+        with patch.dict(os.environ, {"FAKE_API_AUTH": "1"}):
+            code, manifest = self.invoke(extra=("--seats", "grok"))
+        self.assertEqual(code, 1)
         self.assertNotIn("command", manifest["seats"][0])
 
     def test_invalid_output_is_not_no_findings(self):
@@ -137,6 +153,14 @@ class RunnerTests(unittest.TestCase):
             code, manifest = self.invoke(extra=("--seats", "grok"))
         self.assertEqual(code, 1)
         self.assertFalse(manifest["complete"])
+
+    def test_grok_incomplete_response_is_failure(self):
+        for reason in ("max_tokens", "max_turn_requests", "cancelled", "refusal"):
+            with self.subTest(reason=reason), patch.dict(os.environ, {"FAKE_STOP_REASON": reason}):
+                code, manifest = self.invoke(extra=("--seats", "grok"))
+                self.assertEqual(code, 1)
+                self.assertFalse(manifest["complete"])
+                shutil.rmtree(self.root / "output")
 
     def test_malformed_envelope_preserves_other_seat_results(self):
         for shape in ("list", "result-list"):
@@ -168,8 +192,8 @@ class RunnerTests(unittest.TestCase):
             "line": None, "problem": "Missing file", "evidence": "Caller imports missing.py",
             "proposed_check": "Inspect import", "remedy": "Add file"}], "coverage_gaps": []}, "run")
 
-    def test_cursor_commentary_before_terminal_json(self):
-        report = panel.decode_json('I will read request.txt. {"findings": [], "coverage_gaps": []}')
+    def test_commentary_before_terminal_json(self):
+        report = panel.decode_json('Here is the review. {"findings": [], "coverage_gaps": []}')
         panel.validate_report(report, "run")
         with self.assertRaises(ValueError):
             panel.decode_json('{"findings": [], "coverage_gaps": []} unfinished answer')

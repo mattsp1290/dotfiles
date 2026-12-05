@@ -19,12 +19,14 @@ ACTIVE = set()
 ACTIVE_LOCK = threading.Lock()
 STOP = threading.Event()
 SEATS = ('opus', 'sol', 'grok')
-DEFAULTS = {'opus': 'opus', 'sol': 'gpt-6.1-sol', 'grok': 'grok-4.7-high'}
+DEFAULTS = {'opus': 'opus', 'sol': 'gpt-6.1-sol', 'grok': 'grok-4.7'}
 # Keep the caller's environment intact. These changes apply only to child CLIs.
 EXCLUDE = {
     'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
     'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL',
     'CODEX_API_KEY', 'CURSOR_API_KEY', 'CURSOR_AUTH_TOKEN', 'CURSOR_API_ENDPOINT',
+    'GROK_API_KEY', 'GROK_AUTH_TOKEN', 'GROK_API_ENDPOINT', 'GROK_BASE_URL',
+    'XAI_API_KEY', 'XAI_BASE_URL', 'XAI_API_BASE_URL',
     'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT',
 }
 PREFIXES = ('CLAUDE_CODE_USE_', 'ANTHROPIC_CUSTOM_', 'AWS_BEARER_TOKEN_')
@@ -62,7 +64,7 @@ def execute(argv, cwd, env, timeout, prompt=None):
 
 def binary(seat):
     names = {'opus': ('claude',), 'sol': ('codex',),
-             'grok': ('cursor-agent', 'agent')}[seat]
+             'grok': ('grok',)}[seat]
     for name in names:
         found = shutil.which(name)
         if found:
@@ -73,7 +75,7 @@ def binary(seat):
 def valid_model(seat, model):
     patterns = {'opus': r'(?:opus|claude-opus-[a-z0-9.-]+)',
                 'sol': r'gpt-[0-9.]+-sol',
-                'grok': r'(?:cursor-)?grok-[a-z0-9.-]+'}
+                'grok': r'grok-[a-z0-9.-]+'}
     if not re.fullmatch(patterns[seat], model):
         raise ValueError(f'{seat}: model must explicitly belong to the {seat} family')
 
@@ -86,7 +88,7 @@ def preflight(seat, model, cwd, env):
     elif seat == 'sol':
         argv = [cli, 'login', 'status']
     else:
-        argv = [cli, 'status', '--format', 'json']
+        argv = [cli, 'whoami', '--format', 'json']
     code, out, err = execute(argv, cwd, env, 30)
     if code:
         raise ValueError(f'{seat}: CLI/auth preflight exited {code}; check CLI version, sandbox '
@@ -101,8 +103,8 @@ def preflight(seat, model, cwd, env):
     else:
         data = json.loads(out)
         if not isinstance(data, dict):
-            raise ValueError('Cursor auth returned an unexpected JSON shape')
-        okay = data.get('isAuthenticated') and data.get('hasAccessToken')
+            raise ValueError('Grok auth returned an unexpected JSON shape')
+        okay = data.get('isAuthenticated') is True and data.get('hasAccessToken') is True
     if not okay:
         raise ValueError(f'{seat}: subscription login not verified; sign in locally (no API key)')
     if seat != 'grok':
@@ -119,12 +121,15 @@ def preflight(seat, model, cwd, env):
             raise ValueError('sol: Codex lacks global --ask-for-approval; update it locally')
     if seat == 'grok':
         code, help_text, _ = execute([cli, '--help'], cwd, env, 30)
-        if code or any(flag not in help_text for flag in ('--mode', '--list-models', '--print', '--trust', '--model', '--output-format')):
-            raise ValueError('grok: update Cursor CLI; read-only mode/model discovery required')
+        required = ('--prompt-file', '--model', '--reasoning-effort', '--output-format',
+                    '--tools', '--deny', '--permission-mode', '--sandbox',
+                    '--no-subagents', '--no-memory', '--disable-web-search')
+        if code or any(flag not in help_text for flag in required):
+            raise ValueError('grok: update Grok CLI; required headless/isolation flags unavailable')
         code, models, _ = execute([cli, 'models'], cwd, env, 30)
-        ids = set(re.findall(r'^([a-z0-9.-]+)\s+-', models, re.MULTILINE))
+        ids = set(re.findall(r'^\s*[-*]\s+([a-z0-9.-]+)(?:\s|$)', models, re.MULTILINE))
         if code or model not in ids:
-            raise ValueError(f'grok: requested model {model} unavailable; inspect cursor-agent models')
+            raise ValueError(f'grok: requested model {model} unavailable; inspect grok models')
     return cli
 
 
@@ -137,10 +142,12 @@ def command(seat, cli, model, response, prompt):
                 '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only',
                 '--model', model, '-c', 'model_reasoning_effort="high"', '--json',
                 '--output-last-message', str(response), '-'], prompt
-    # Cursor's documented headless transport uses a prompt argument. Bound it below
-    # the per-argument OS limit and use no shell. The workspace contains no repository.
-    return [cli, '--print', '--trust', '--mode', 'ask', '--output-format', 'stream-json',
-            '--model', model, prompt], None
+    packet = response.parent / 'request.txt'
+    packet.write_text(prompt, encoding='utf-8')
+    return [cli, '--prompt-file', str(packet), '--output-format', 'json',
+            '--model', model, '--reasoning-effort', 'high', '--tools', '',
+            '--deny', 'MCPTool', '--permission-mode', 'dontAsk', '--sandbox', 'enabled',
+            '--no-subagents', '--no-memory', '--disable-web-search'], None
 
 
 def parse_response(seat, raw, response):
@@ -149,12 +156,13 @@ def parse_response(seat, raw, response):
         if any(e.get('type') in ('error', 'turn.failed') for e in events):
             raise ValueError('CLI reported a failed turn; inspect stdout.jsonl')
         return response.read_text() if response.exists() else '', None, []
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        if seat != 'grok':
-            raise
-        data = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    data = json.loads(raw)
+    if seat == 'grok':
+        if not isinstance(data, dict) or data.get('stopReason') != 'end_turn' or data.get('type') == 'error':
+            raise ValueError('Grok returned an error or incomplete response; inspect stdout.jsonl')
+        usage = list(data.get('modelUsage', {}))
+        reported = data.get('model') or (usage[0] if len(usage) == 1 else None)
+        return data.get('text', ''), reported, usage
     primary = None
     # Claude can emit an event array even with --output-format json. Select the
     # terminal result, and obtain identity from its system/init event if present.
@@ -182,17 +190,13 @@ def parse_response(seat, raw, response):
 def verify_reported_model(seat, requested, reported, usage):
     patterns = {'opus': r'^(?:claude-)?opus(?:$|[-.])',
                 'sol': r'^gpt-[0-9.]+-sol(?:$|[-.])',
-                'grok': r'^(?:cursor-)?grok-[0-9]'}
+                'grok': r'^grok-[0-9]'}
     normalized = reported.lower() if reported else None
-    if seat == 'grok' and normalized and normalized.startswith('grok '):
-        # Cursor init reports a display name, e.g. Grok 4.7 256K High.
-        normalized = re.sub(r'\s+\d+(?:\.\d+)?[km]\b', '', normalized)
-        normalized = re.sub(r'\s+', '-', normalized.replace('extra high', 'xhigh').strip())
     if normalized and not re.search(patterns[seat], normalized):
         raise ValueError(f'CLI reported a different model family: {reported}')
     if not reported and usage:
         raise ValueError('Mixed usage models without primary identity; model selection is unverified')
-    if normalized and requested != 'opus' and normalized != requested.removeprefix('cursor-'):
+    if normalized and requested != 'opus' and normalized != requested:
         # A pinned identifier must agree when the CLI supplies one. Unknown identity
         # stays explicit in metadata rather than inferred from generated prose.
         raise ValueError(f'CLI reported {reported}, requested {requested}')
@@ -213,7 +217,7 @@ def run_seat(seat, model, prompt, output, timeout):
             response = Path(tmp) / 'response.md'
             argv, stdin = command(seat, cli, model, response, prompt)
             # The raw prompt is saved once at the run root, not duplicated in metadata.
-            meta['command'] = argv[:-1] + ['<prompt>'] if seat == 'grok' else argv
+            meta['command'] = argv
             code, out, err = execute(argv, tmp, env, timeout, stdin)
             meta['exit_code'] = code
             (target / 'stdout.jsonl').write_text(out)
