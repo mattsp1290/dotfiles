@@ -111,7 +111,7 @@ def check_auth(seat):
                 "sol": ["codex", "login", "status"],
                 "grok": ["grok", "whoami", "--format", "json"]}
     login = {"opus": "claude auth login", "sol": "codex login",
-             "grok": "grok login --device-auth"}
+             "grok": "grok login"}
     with tempfile.TemporaryDirectory(prefix="gauntlet-auth-") as cwd:
         code, stdout, stderr = execute(commands[seat], cwd, 30)
     result = stdout + stderr

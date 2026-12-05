@@ -51,7 +51,7 @@ same family with the runner's model flags. Never silently use Auto or another
 family. Record requested models and returned model metadata where available;
 a requested slug alone does not prove the actual serving model.
 
-For local Grok setup use `grok login --device-auth`. The runner verifies
+For local Grok setup use `grok login`. The runner verifies
 access-token login with `grok whoami --format json`. It follows the official
 [headless mode reference](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md).
 Native JSON uses `text`, `stopReason`, and `modelUsage`. Only

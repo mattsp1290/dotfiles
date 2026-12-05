@@ -133,7 +133,7 @@ class RunnerTests(unittest.TestCase):
         with patch.dict(os.environ, {"FAKE_AUTH_FAIL": "grok"}):
             code, manifest = self.invoke(extra=("--seats", "grok"))
         self.assertEqual(code, 1)
-        self.assertIn("grok login --device-auth", manifest["seats"][0]["error"])
+        self.assertIn("grok login", manifest["seats"][0]["error"])
         self.assertNotIn("command", manifest["seats"][0])
 
     def test_grok_api_auth_cannot_replace_subscription(self):
