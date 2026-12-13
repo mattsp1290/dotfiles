@@ -10,7 +10,7 @@ python3 <skill-dir>/scripts/panel.py run --prompt <proposal-packet.md> --out <pl
 python3 <skill-dir>/scripts/panel.py run --prompt <refinement-packet.md> --out <plan-dir>/research/refinement/pass-1
 ```
 
-Use `--seat opus|sol|agy` to retry just one seat in a **new** output directory. Never overwrite earlier evidence. The helper runs seats concurrently and returns nonzero if any selected seat fails. It records per-seat responses, raw output, diagnostics, model/command metadata, prompt SHA-256, and a manifest. A complete subprocess is only a transport success: the caller still checks the proposal/refinement contract and requirement coverage. Authentication text and credentials are not copied into results.
+Use `--seat opus|sol|agy` to retry just one seat in a **new** output directory. Never overwrite earlier evidence. The helper runs seats concurrently and returns nonzero if any selected seat fails. It records per-seat responses, raw output, diagnostics, model/command metadata, prompt SHA-256, and a manifest. A complete subprocess is only a transport success: the caller still checks the proposal/refinement contract and requirement coverage. Failure diagnostics record the command and exit status or timeout; CLI stderr is never copied into results. The agy contract is shared in `../../_shared/agy_seat.py`.
 
 Defaults: Opus alias `opus` with high effort; Sol `gpt-6.1-sol` with high effort; agy `gemini-4-neon-high` (Gemini 4 Neon, High effort). These are explicit CLI model identifiers, not native subagent aliases. Doctor checks CLI capabilities and the stored login route; it cannot prove Claude/Sol model entitlement or available quota without a generation. Only a successful model run establishes that availability. Inspect current CLI help and `agy models` if a model is rejected. Override with `--opus-model`, `--sol-model`, or `--agy-model` using another **verified identifier of the same family**; record the change. Never use `auto` or a different family. Metadata distinguishes requested identifiers from any model identity the CLI actually reports; lack of a returned identity must not be presented as independent model verification. For Claude, a mixed usage summary without a primary identity is ambiguous and fails the seat; incidental helper-model usage alongside an explicit Opus primary is accepted.
 
@@ -46,7 +46,7 @@ Prepend this contract to the shared brief:
 
 The same task and evidence go to all seats. The task-specific scoring rubric stays with the caller until selection. Do not bias seats toward a preferred implementation. Preserve packet bytes and SHA-256 in the output directory.
 
-agy JSON must contain `status: SUCCESS`, a nonempty `response`, and no nonempty `error`. Reported model identity is unavailable; metadata records the requested identifier without claiming independent verification. Never run Opus/Sonnet through agy as a substitute for the Opus seat; this seat is Gemini Neon only.
+agy JSON must contain `status: SUCCESS`, a nonempty `response`, and no nonempty `error`. Omitted model identity is recorded as unknown; a supplied identity must be a nonempty string matching the requested Neon model, case-insensitively. Never run Opus/Sonnet through agy as a substitute for the Opus seat; this seat is Gemini Neon only.
 
 ## Provenance
 

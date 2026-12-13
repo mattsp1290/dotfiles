@@ -33,7 +33,9 @@ elif args[-2:] == ['login','status']:
 elif args == ['usage']:
  sys.exit(1 if os.getenv('TEST_API_AUTH') else 0)
 elif args[-1:] == ['--help']:
- print('--dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox --prompt --reasoning-effort --deny --permission-mode --no-subagents --no-memory --disable-web-search --print --model --verbose --ask-for-approval --skip-git-repo-check --ignore-user-config --ephemeral --sandbox --json --output-last-message --safe-mode --effort --tools --no-session-persistence --output-format', file=sys.stderr if seat == 'agy' else sys.stdout)
+ if seat == 'agy':
+  print('-p --model --output-format --dangerously-skip-permissions', file=sys.stderr); sys.exit(0)
+ print('--dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox -p --reasoning-effort --deny --permission-mode --no-subagents --no-memory --disable-web-search --print --model --verbose --ask-for-approval --skip-git-repo-check --ignore-user-config --ephemeral --sandbox --json --output-last-message --safe-mode --effort --tools --no-session-persistence --output-format', file=sys.stderr if seat == 'agy' else sys.stdout)
 elif args == ['models']:
  print('gemini-4-neon-high\ngemini-4-neon-low')
 else:
@@ -56,6 +58,7 @@ else:
   pathlib.Path('source.txt').write_text('changed by agent')
  if seat == 'agy':
   assert sys.stdin.read() == ''
+  assert len(args) == 6 and args[1] == '--model' and args[3:] == ['--dangerously-skip-permissions', '--output-format', 'json']
   assert args[0].startswith('-p=Read the full request in ')
   prompt = pathlib.Path(args[0].split(' in ',1)[1].split(' and follow it exactly.',1)[0]).read_text()
  else:
@@ -99,8 +102,7 @@ class PanelTests(unittest.TestCase):
         self.env = dict(os.environ, **routing, **{'TEST_EXPECT_' + k: v for k, v in routing.items()})
         self.env.update(dict(PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                         ANTHROPIC_API_KEY='sentinel', OPENAI_API_KEY='sentinel',
-                        CURSOR_API_KEY='sentinel', GEMINI_API_KEY='sentinel', GOOGLE_API_KEY='sentinel',
-                        GOOGLE_GENAI_USE_VERTEXAI='1', GOOGLE_APPLICATION_CREDENTIALS='sentinel',
+                        CURSOR_API_KEY='sentinel',
                         XAI_API_KEY='sentinel', XAI_BASE_URL='sentinel', TEST_REPO=str(self.root)))
 
     def run_cli(self, *args, **env):
@@ -250,12 +252,12 @@ class PanelTests(unittest.TestCase):
             panel.parse_response('agy', json.dumps({'response':'text', 'status':'SUCCESS', 'error':'failed'}), self.root / 'none')
 
     def test_agy_help_flags_on_stderr(self):
-        required = '--prompt --model --output-format --dangerously-skip-permissions'
+        required = '-p --model --output-format --dangerously-skip-permissions'
         for flag in required.split():
             with self.subTest(flag=flag), patch.object(panel, 'binary', return_value='agy'), patch.object(panel, 'execute', side_effect=[(0, '', ''), (0, '', required.replace(flag, ''))]):
                 with self.assertRaisesRegex(ValueError, 'required headless/full-access flags'):
                     panel.preflight('agy', 'gemini-4-neon-high', self.root, {})
-        with patch.object(panel, 'binary', return_value='agy'), patch.object(panel, 'execute', side_effect=[(0, '', ''), (0, '', required.replace('--prompt', '-p')), (0, 'gemini-4-neon-high', '')]):
+        with patch.object(panel, 'binary', return_value='agy'), patch.object(panel, 'execute', side_effect=[(0, '', ''), (0, '', required), (0, 'gemini-4-neon-high', '')]):
             panel.preflight('agy', 'gemini-4-neon-high', self.root, {})
 
     def test_agy_usage_diagnostics(self):
@@ -264,7 +266,7 @@ class PanelTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f'exited {code}') as caught:
                     panel.preflight('agy', 'gemini-4-neon-high', self.root, {})
                 message = str(caught.exception)
-                self.assertIn('service unavailable', message)
+                self.assertNotIn('service unavailable', message)
                 self.assertIn('agy login', message)
                 self.assertNotIn('private-token', message)
                 self.assertNotIn('\x1b', message)
@@ -281,13 +283,14 @@ class PanelTests(unittest.TestCase):
         for model in ('claude-opus-5', 'gemini-3-pro'):
             with self.assertRaises(ValueError):
                 panel.valid_model('agy', model)
-        run = self.run_cli('doctor', '--seat', 'gr' + 'ok')
+        run = self.run_cli('doctor', '--seat', 'grok')
         self.assertNotEqual(run.returncode, 0)
 
-    def test_agy_missing_binary_names_login(self):
-        with patch.object(panel.shutil, 'which', return_value=None):
-            with self.assertRaisesRegex(ValueError, 'agy login'):
-                panel.binary('agy')
+    def test_missing_binary_names_login_for_each_seat(self):
+        for seat, login in panel.LOGIN_COMMANDS.items():
+            with self.subTest(seat=seat), patch.object(panel.shutil, 'which', return_value=None):
+                with self.assertRaisesRegex(ValueError, login):
+                    panel.binary(seat)
 
     def test_cancellation_prevents_later_launches(self):
         panel.STOP.set()
@@ -305,6 +308,27 @@ class PanelTests(unittest.TestCase):
             self.assertNotIn('ANTHROPIC_API_KEY', child)
             self.assertNotIn('CLAUDE_CODE_USE_BEDROCK', child)
             self.assertEqual(os.environ['ANTHROPIC_API_KEY'], 'sentinel')
+
+
+    def test_agy_preflight_stage_failures_and_exact_flags(self):
+        required = '-p --model --output-format --dangerously-skip-permissions'
+        for stage in range(3):
+            for failure in ((7, '', 'opaque-credential'), (124, '', 'opaque-credential'),
+                            subprocess.TimeoutExpired('agy', 30, stderr=b'opaque-credential')):
+                values = [(0, '', ''), (0, required, ''), (0, 'gemini-4-neon-high', '')][:stage]
+                values.append(failure)
+                with self.subTest(stage=stage, failure=failure), patch.object(panel, "binary", return_value="agy"), patch.object(panel, "execute", side_effect=values):
+                    with self.assertRaises(ValueError) as caught:
+                        panel.preflight("agy", "gemini-4-neon-high", self.root, {})
+                    message = str(caught.exception)
+                    self.assertIn(('agy usage', 'agy --help', 'agy models')[stage], message)
+                    self.assertNotIn('unavailable', message)
+                    self.assertNotIn('opaque-credential', message)
+        for flag in required.split():
+            help_text = required.replace(flag, flag + '-interactive')
+            with self.subTest(flag=flag), patch.object(panel, "binary", return_value="agy"), patch.object(panel, "execute", side_effect=[(0, "", ""), (0, help_text, "")]):
+                with self.assertRaisesRegex(ValueError, 'required headless/full-access flags'):
+                    panel.preflight("agy", "gemini-4-neon-high", self.root, {})
 
 
 if __name__ == '__main__':

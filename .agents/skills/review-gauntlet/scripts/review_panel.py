@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Subscription-only CLI planning and independent packet review. Python 3.10+."""
 
+import sys
+sys.dont_write_bytecode = True
+
 import argparse
 import concurrent.futures
 import hashlib
@@ -10,11 +13,12 @@ from pathlib import Path
 import re
 import signal
 import subprocess
-import sys
 import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
-from subscription_routing import agy_env, agy_help_supported, preflight_error
+from agy_seat import (agy_env, agy_preflight, agy_argv, parse_agy_response,
+                      verify_agy_model, NEON_MODEL, MODEL_IDENTITY_NOTE,
+                      LOGIN_COMMANDS, missing_cli_error, preflight_error)
 from repository_state import repository_root, snapshot, verify, write_json
 
 
@@ -57,7 +61,6 @@ def subscription_env(seat=None):
         "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE",
         "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_THREAD_ID",
         "CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_API_ENDPOINT",
-        *(('GR' + 'OK') + suffix for suffix in ('_API_KEY', '_AUTH_TOKEN', '_API_ENDPOINT', '_BASE_URL')),
         "XAI_API_KEY", "XAI_BASE_URL", "XAI_API_BASE_URL",
     ):
         env.pop(key, None)
@@ -111,22 +114,23 @@ def execute(command, cwd, timeout, stdin=None, seat=None):
     return proc.returncode, stdout, stderr
 
 
-def check_auth(seat, repo, model=None):
+def check_auth(seat, repo, model):
     commands = {"opus": ["claude", "auth", "status"],
-                "sol": ["codex", "login", "status"],
-                "agy": ["agy", "usage"]}
-    login = {"opus": "claude auth login", "sol": "codex login",
-             "agy": "agy login"}
+                "sol": ["codex", "login", "status"]}
+    login = LOGIN_COMMANDS
     if not Path(repo).is_dir():
         raise ValueError(f"repository directory does not exist or is not a directory: {repo}")
+    if seat == "agy":
+        agy_preflight(lambda argv: execute(argv, repo, 30, seat=seat), model)
+        return {"seat": seat, "auth": "subscription", "status": "ready"}
     try:
         code, stdout, stderr = execute(commands[seat], repo, 30, seat=seat)
     except FileNotFoundError:
-        raise ValueError(f"{seat}: missing CLI; run `{login[seat]}` after installing it") from None
-    except subprocess.TimeoutExpired as error:
-        raise ValueError(preflight_error(seat, 124, error.stderr)) from None
+        raise ValueError(missing_cli_error(seat, commands[seat][0], login[seat])) from None
+    except subprocess.TimeoutExpired:
+        raise ValueError(preflight_error(seat, " ".join(commands[seat]), 124)) from None
     if code:
-        raise ValueError(preflight_error(seat, code, stderr))
+        raise ValueError(preflight_error(seat, " ".join(commands[seat]), code))
     result = stdout + stderr
     if seat == "opus":
         auth = json.loads(stdout)
@@ -135,25 +139,15 @@ def check_auth(seat, repo, model=None):
         ok = auth.get("loggedIn") is True and auth.get("authMethod") == "claude.ai"
     elif seat == "sol":
         ok = "logged in using chatgpt" in result.lower()
-    else:
-        ok = code == 0
-    if code or not ok:
+    if not ok:
         raise ValueError(f"{seat}: subscription login required; run `{login[seat]}`")
-    if seat == "agy":
-        code, help_out, help_err = execute(["agy", "--help"], repo, 30, seat=seat)
-        if code or not agy_help_supported(help_out + help_err):
-            raise ValueError("agy: update agy CLI; required headless/full-access flags unavailable")
-        code, models, _ = execute(["agy", "models"], repo, 30, seat=seat)
-        available = {line.split()[0] for line in models.splitlines() if line.strip()}
-        if code or model not in available:
-            raise ValueError(f"agy: requested model {model} unavailable; inspect agy models")
     return {"seat": seat, "auth": "subscription", "status": "ready"}
 
 
 def validate_model(seat, model):
     patterns = {"opus": r"(?:opus|claude-opus-[a-z0-9.-]+)",
                 "sol": r"gpt-[0-9.]+-sol(?:-[a-z0-9-]+)?",
-                "agy": r"gemini-4-neon(?:-[a-z0-9]+)*"}
+                "agy": NEON_MODEL}
     if not re.fullmatch(patterns[seat], model):
         raise ValueError(f"{seat}: {model!r} is not an explicit model of the required family")
 
@@ -167,9 +161,7 @@ def command_for(seat, model, work):
                 "--model", model, "--ephemeral", "-c", 'forced_login_method="chatgpt"',
                 "-c", 'model_reasoning_effort="high"',
                 "--output-last-message", str(work / "answer.txt"), "-"]
-    prompt = f"Read the full request in {(work / 'request.txt').resolve()} and follow it exactly. Return only the requested report."
-    return ["agy", "-p=" + prompt, "--model", model,
-            "--dangerously-skip-permissions", "--output-format", "json"]
+    return agy_argv("agy", model, work / "request.txt")
 
 
 def decode_json(text):
@@ -232,7 +224,7 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
     result = {"seat": seat, "requested_model": model, "status": "failed"}
     if seat == "agy":
         result["reported_model"] = None
-        result["model_identity_note"] = "Reported identity unavailable; requested model is not independently verified"
+        result["model_identity_note"] = MODEL_IDENTITY_NOTE
     try:
         result.update(check_auth(seat, repo, model))
         result["status"] = "failed"
@@ -241,7 +233,7 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
         code, stdout, stderr = execute(command, repo, timeout,
                                        request if seat != "agy" else None, seat=seat)
         (work / "stdout.txt").write_text(stdout, encoding="utf-8")
-        (work / "stderr.txt").write_text(stderr, encoding="utf-8")
+        (work / "stderr.txt").write_text("CLI exited " + str(code), encoding="utf-8")
         result["exit_code"] = code
         if code:
             raise ValueError(f"CLI exited {code}; inspect raw output")
@@ -249,21 +241,15 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
             answer = (work / "answer.txt").read_text(encoding="utf-8")
         else:
             envelope = json.loads(stdout)
-            if not isinstance(envelope, dict):
-                raise ValueError("CLI envelope must be an object")
             if seat == "agy":
-                if (envelope.get("status") != "SUCCESS" or envelope.get("error")
-                        or not isinstance(envelope.get("response"), str) or not envelope["response"].strip()):
-                    raise ValueError("agy returned an error or incomplete response")
-                answer = envelope["response"]
-                reported = envelope.get("model")
-                if isinstance(reported, str):
-                    result["reported_model"] = reported
+                answer, reported = parse_agy_response(envelope)
+                verify_agy_model(model, reported)
+                result["reported_model"] = reported
+                if reported is not None:
                     result.pop("model_identity_note", None)
-                    validate_model("agy", reported)
-                    if reported != model:
-                        raise ValueError(f"agy: CLI reported {reported}, requested {model}")
             else:
+                if not isinstance(envelope, dict):
+                    raise ValueError("CLI envelope must be an object")
                 if envelope.get("is_error") or envelope.get("type") != "result":
                     raise ValueError("CLI returned an error or non-result envelope")
                 answer = envelope["result"]
@@ -280,7 +266,7 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
         result["error"] = str(error)
         if isinstance(error, subprocess.TimeoutExpired):
             (work / "stdout.txt").write_text(error.stdout or "", encoding="utf-8")
-            (work / "stderr.txt").write_text(error.stderr or "", encoding="utf-8")
+            (work / "stderr.txt").write_text("CLI timed out", encoding="utf-8")
     return result
 
 

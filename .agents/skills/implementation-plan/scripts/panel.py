@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Run independent subscription CLI seats; Python 3.10+, standard library only."""
+import sys
+sys.dont_write_bytecode = True
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -11,12 +14,13 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
-from subscription_routing import agy_env, agy_help_supported, preflight_error
+from agy_seat import (agy_env, agy_preflight, agy_argv, parse_agy_response,
+                      verify_agy_model, NEON_MODEL, MODEL_IDENTITY_NOTE,
+                      LOGIN_COMMANDS, missing_cli_error, preflight_error)
 from repository_state import repository_root, snapshot, verify, write_json
 
 ACTIVE = set()
@@ -29,7 +33,6 @@ EXCLUDE = {
     'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
     'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL',
     'CODEX_API_KEY', 'CURSOR_API_KEY', 'CURSOR_AUTH_TOKEN', 'CURSOR_API_ENDPOINT',
-    *(('GR' + 'OK') + suffix for suffix in ('_API_KEY', '_AUTH_TOKEN', '_API_ENDPOINT', '_BASE_URL')),
     'XAI_API_KEY', 'XAI_BASE_URL', 'XAI_API_BASE_URL',
     'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT',
 }
@@ -74,14 +77,13 @@ def binary(seat):
         found = shutil.which(name)
         if found:
             return found
-    raise ValueError(f'{seat}: missing CLI ({" or ".join(names)}); install it and log in locally'
-                     + (' with agy login' if seat == 'agy' else ''))
+    raise ValueError(missing_cli_error(seat, names[0], LOGIN_COMMANDS[seat]))
 
 
 def valid_model(seat, model):
     patterns = {'opus': r'(?:opus|claude-opus-[a-z0-9.-]+)',
                 'sol': r'gpt-[0-9.]+-sol',
-                'agy': r'gemini-4-neon(?:-[a-z0-9]+)*'}
+                'agy': NEON_MODEL}
     if not re.fullmatch(patterns[seat], model):
         raise ValueError(f'{seat}: model must explicitly belong to the {seat} family')
 
@@ -89,15 +91,16 @@ def valid_model(seat, model):
 def preflight(seat, model, cwd, env):
     valid_model(seat, model)
     cli = binary(seat)
+    if seat == 'agy':
+        agy_preflight(lambda argv: execute(argv, cwd, env, 30), model, cli)
+        return cli
     if seat == 'opus':
         argv = [cli, 'auth', 'status']
-    elif seat == 'sol':
-        argv = [cli, 'login', 'status']
     else:
-        argv = [cli, 'usage']
+        argv = [cli, 'login', 'status']
     code, out, err = execute(argv, cwd, env, 30)
     if code:
-        raise ValueError(preflight_error(seat, code, err))
+        raise ValueError(preflight_error(seat, " ".join([Path(argv[0]).name, *argv[1:]]), code))
     if seat == 'opus':
         data = json.loads(out)
         if not isinstance(data, dict):
@@ -105,27 +108,17 @@ def preflight(seat, model, cwd, env):
         okay = data.get('loggedIn') and data.get('authMethod') == 'claude.ai'
     elif seat == 'sol':
         okay = 'logged in using chatgpt' in (out + err).lower()
-    else:
-        okay = True  # agy usage exits zero only with subscription login.
     if not okay:
-        raise ValueError(f'{seat}: subscription login not verified; sign in locally (no API key)')
-    if seat != 'agy':
-        help_args = [cli, 'exec', '--help'] if seat == 'sol' else [cli, '--help']
-        required = (('--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '--model', '--json', '--output-last-message')
-                    if seat == 'sol' else
-                    ('--dangerously-skip-permissions', '--print', '--model', '--effort', '--no-session-persistence', '--output-format', '--verbose'))
-        code, help_text, _ = execute(help_args, cwd, env, 30)
-        if code or any(flag not in help_text for flag in required):
-            raise ValueError(f'{seat}: CLI lacks required headless/full-access flags; update it locally')
-    if seat == 'agy':
-        code, help_text, help_error = execute([cli, '--help'], cwd, env, 30)
-        help_text += help_error  # agy writes its help to stderr.
-        if code or not agy_help_supported(help_text):
-            raise ValueError('agy: update agy CLI; required headless/full-access flags unavailable')
-        code, models, _ = execute([cli, 'models'], cwd, env, 30)
-        ids = {line.split()[0] for line in models.splitlines() if line.strip()}
-        if code or model not in ids:
-            raise ValueError(f'agy: requested model {model} unavailable; inspect agy models')
+        raise ValueError(f'{seat}: subscription login required; run `{LOGIN_COMMANDS[seat]}`')
+    help_args = [cli, 'exec', '--help'] if seat == 'sol' else [cli, '--help']
+    required = (('--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '--model', '--json', '--output-last-message')
+                if seat == 'sol' else
+                ('--dangerously-skip-permissions', '--print', '--model', '--effort', '--no-session-persistence', '--output-format', '--verbose'))
+    code, help_text, _ = execute(help_args, cwd, env, 30)
+    if code:
+        raise ValueError(preflight_error(seat, ' '.join([Path(help_args[0]).name, *help_args[1:]]), code))
+    if any(flag not in help_text for flag in required):
+        raise ValueError(f'{seat}: CLI lacks required headless/full-access flags; update it locally')
     return cli
 
 
@@ -140,9 +133,7 @@ def command(seat, cli, model, response, prompt):
                 '--output-last-message', str(response), '-'], prompt
     packet = response.parent / 'request.txt'
     packet.write_text(prompt, encoding='utf-8')
-    instruction = f"Read the full request in {packet.resolve()} and follow it exactly. Return only the requested report."
-    return [cli, '-p=' + instruction, '--model', model,
-            '--dangerously-skip-permissions', '--output-format', 'json'], None
+    return agy_argv(cli, model, packet), None
 
 
 def parse_response(seat, raw, response):
@@ -153,10 +144,8 @@ def parse_response(seat, raw, response):
         return response.read_text() if response.exists() else '', None, []
     data = json.loads(raw)
     if seat == 'agy':
-        if (not isinstance(data, dict) or data.get('status') != 'SUCCESS' or data.get('error')
-                or not isinstance(data.get('response'), str) or not data['response'].strip()):
-            raise ValueError('agy returned an error or incomplete response; inspect stdout.jsonl')
-        return data['response'], data.get('model') if isinstance(data.get('model'), str) else None, []
+        response_text, reported = parse_agy_response(data)
+        return response_text, reported, []
     primary = None
     # Claude can emit an event array even with --output-format json. Select the
     # terminal result, and obtain identity from its system/init event if present.
@@ -182,9 +171,10 @@ def parse_response(seat, raw, response):
 
 
 def verify_reported_model(seat, requested, reported, usage):
+    if seat == 'agy':
+        return verify_agy_model(requested, reported)
     patterns = {'opus': r'^(?:claude-)?opus(?:$|[-.])',
-                'sol': r'^gpt-[0-9.]+-sol(?:$|[-.])',
-                'agy': r'^gemini-4-neon(?:$|-)'}
+                'sol': r'^gpt-[0-9.]+-sol(?:$|[-.])'}
     normalized = reported.lower() if reported else None
     if normalized and not re.search(patterns[seat], normalized):
         raise ValueError(f'CLI reported a different model family: {reported}')
@@ -205,7 +195,7 @@ def run_seat(seat, model, prompt, output, timeout, repo):
             'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
             'reported_model': None, 'repository': str(repo)}
     if seat == 'agy':
-        meta['model_identity_note'] = 'Reported identity unavailable; requested model is not independently verified'
+        meta['model_identity_note'] = MODEL_IDENTITY_NOTE
     try:
         env = child_env(seat)
         cli = preflight(seat, model, repo, env)
@@ -216,16 +206,16 @@ def run_seat(seat, model, prompt, output, timeout, repo):
         code, out, err = execute(argv, repo, env, timeout, stdin)
         meta['exit_code'] = code
         (target / 'stdout.jsonl').write_text(out)
-        (target / 'stderr.txt').write_text(err)
+        (target / 'stderr.txt').write_text('CLI exited ' + str(code))
         if code:
             raise ValueError(f'CLI exited {code}; inspect per-seat logs')
         result, reported, usage = parse_response(seat, out, response)
-        meta.update(reported_model=reported, usage_models=usage)
-        if reported:
-            meta.pop('model_identity_note', None)
         if not isinstance(result, str) or not result.strip():
             raise ValueError('CLI returned no usable final text')
         verify_reported_model(seat, model, reported, usage)
+        meta.update(reported_model=reported, usage_models=usage)
+        if reported:
+            meta.pop('model_identity_note', None)
         (target / 'response.md').write_text(result.rstrip() + '\n')
         meta.update(status='complete', reported_model=reported)
     except Exception as exc:
