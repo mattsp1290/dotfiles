@@ -20,14 +20,16 @@ import review_panel as panel
 FAKE_CLI = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
-seat = {"claude":"opus", "codex":"sol", "grok":"grok"}[pathlib.Path(sys.argv[0]).name]
-assert not any(k in os.environ for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CURSOR_API_KEY", "GROK_API_KEY", "XAI_API_KEY", "XAI_BASE_URL", "CLAUDECODE"))
-if "status" in args or args == ["whoami", "--format", "json"]:
-    if os.getenv("FAKE_AUTH_FAIL") == seat:
+seat = {"claude":"opus", "codex":"sol", "agy":"agy"}[pathlib.Path(sys.argv[0]).name]
+assert not any(k in os.environ for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CURSOR_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "XAI_API_KEY", "XAI_BASE_URL", "CLAUDECODE"))
+if "status" in args or args == ["usage"]:
+    if os.getenv("FAKE_AUTH_FAIL") == seat or (seat == "agy" and os.getenv("FAKE_API_AUTH")):
         print(json.dumps({"isAuthenticated":False})); sys.exit(1)
     print(json.dumps({"loggedIn":True, "authMethod":"claude.ai"}) if seat == "opus" else
-          "Logged in using ChatGPT" if seat == "sol" else json.dumps({"isAuthenticated":True, "hasAccessToken":not bool(os.getenv("FAKE_API_AUTH"))}))
+          "Logged in using ChatGPT" if seat == "sol" else "Subscription usage table")
     sys.exit(0)
+if args == ["models"]:
+    print("gemini-4-neon-high\\n gemini-4-neon-low"); sys.exit(0)
 if os.getenv("FAKE_FAIL") == seat:
     print("intentional failure", file=sys.stderr); sys.exit(7)
 if os.getenv("FAKE_SLEEP") == seat:
@@ -39,9 +41,15 @@ assert pathlib.Path.cwd() == pathlib.Path(os.environ["FAKE_REPO"])
 assert not any(flag in args for flag in ("--tools", "--deny", "--safe-mode", "--strict-mcp-config", "--mcp-config", "--setting-sources", "--ignore-user-config", "--no-subagents", "--no-memory", "--disable-web-search"))
 if os.getenv("FAKE_MUTATE") == seat:
     pathlib.Path("source.txt").write_text("changed by agent")
-request = pathlib.Path(args[args.index("--prompt-file")+1]).read_text() if seat == "grok" else sys.stdin.read()
+if seat == "agy":
+    assert sys.stdin.read() == ""
+    instruction = args[0]
+    assert instruction.startswith("-p=Read the full request in ")
+    request = pathlib.Path(instruction.split(" in ", 1)[1].split(" and follow it exactly.", 1)[0]).read_text()
+else:
+    request = sys.stdin.read()
 if "You are the Opus review planner" in request:
-    report = {"correctness":["sol"], "maintainability":["grok"], "rationale":"Local change", "escalation_triggers":[]}
+    report = {"correctness":["sol"], "maintainability":["agy"], "rationale":"Local change", "escalation_triggers":[]}
 else:
     report = {"findings":[], "coverage_gaps":["Missing callers"] if os.getenv("FAKE_GAP") == seat else []}
 answer = "invalid JSON" if os.getenv("FAKE_INVALID") == seat else json.dumps(report)
@@ -57,15 +65,14 @@ if seat == "sol":
     print(answer)
 else:
     if seat == "opus": assert "--dangerously-skip-permissions" in args
-    if seat == "grok":
-        assert args[args.index("--permission-mode")+1] == "bypassPermissions"
-        assert args[args.index("--sandbox")+1] == "disabled"
-        assert args[args.index("--reasoning-effort")+1] == "high"
+    if seat == "agy":
+        assert "--dangerously-skip-permissions" in args
+        assert "--sandbox" not in args
     shape = os.getenv("FAKE_SHAPE")
-    envelope = ({"text":[] if shape == "result-list" else answer,
-                 "stopReason":os.getenv("FAKE_STOP_REASON", "end_turn"), "modelUsage":{"grok-4.7":{}}} if seat == "grok" else
+    envelope = ({"response":[] if shape == "result-list" else "" if shape == "empty" else answer,
+                 "status":os.getenv("FAKE_STOP_REASON", "SUCCESS")} if seat == "agy" else
                 {"type":"result", "is_error":os.getenv("FAKE_ERROR") == seat, "result":[] if shape == "result-list" else answer})
-    if seat == "grok" and os.getenv("FAKE_ERROR") == seat: envelope = {"type":"error", "message":"failed"}
+    if seat == "agy" and os.getenv("FAKE_ERROR") == seat: envelope["error"] = "failed"
     print(json.dumps([] if shape == "list" else envelope))
 '''
 
@@ -83,7 +90,7 @@ class RunnerTests(unittest.TestCase):
                         "-c", "user.email=fixture@example.com", "commit", "-qm", "fixture"], check=True)
         fakebin = self.root / "bin"
         fakebin.mkdir()
-        for name in ("claude", "codex", "grok"):
+        for name in ("claude", "codex", "agy"):
             path = fakebin / name
             path.write_text(FAKE_CLI)
             path.chmod(0o755)
@@ -92,7 +99,7 @@ class RunnerTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {
             "PATH": str(fakebin) + os.pathsep + os.environ["PATH"],
             "ANTHROPIC_API_KEY": "fake", "OPENAI_API_KEY": "fake",
-            "CURSOR_API_KEY": "fake", "GROK_API_KEY": "fake", "XAI_API_KEY": "fake",
+            "CURSOR_API_KEY": "fake", "GEMINI_API_KEY": "fake", "GOOGLE_API_KEY": "fake", "GOOGLE_APPLICATION_CREDENTIALS": "fake", "GOOGLE_GENAI_USE_VERTEXAI": "1", "XAI_API_KEY": "fake",
             "XAI_BASE_URL": "fake", "CLAUDECODE": "fake", "FAKE_REPO": str(self.root)})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -151,15 +158,15 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("exited 7", manifest["seats"][1]["error"])
 
     def test_auth_failure_prevents_review(self):
-        with patch.dict(os.environ, {"FAKE_AUTH_FAIL": "grok"}):
-            code, manifest = self.invoke(extra=("--seats", "grok"))
+        with patch.dict(os.environ, {"FAKE_AUTH_FAIL": "agy"}):
+            code, manifest = self.invoke(extra=("--seats", "agy"))
         self.assertEqual(code, 1)
-        self.assertIn("grok login", manifest["seats"][0]["error"])
+        self.assertIn("agy login", manifest["seats"][0]["error"])
         self.assertNotIn("command", manifest["seats"][0])
 
-    def test_grok_api_auth_cannot_replace_subscription(self):
+    def test_agy_usage_failure_prevents_launch(self):
         with patch.dict(os.environ, {"FAKE_API_AUTH": "1"}):
-            code, manifest = self.invoke(extra=("--seats", "grok"))
+            code, manifest = self.invoke(extra=("--seats", "agy"))
         self.assertEqual(code, 1)
         self.assertNotIn("command", manifest["seats"][0])
 
@@ -170,15 +177,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(manifest["seats"][0]["status"], "failed")
 
     def test_zero_exit_error_envelope_is_failure(self):
-        with patch.dict(os.environ, {"FAKE_ERROR": "grok"}):
-            code, manifest = self.invoke(extra=("--seats", "grok"))
+        with patch.dict(os.environ, {"FAKE_ERROR": "agy"}):
+            code, manifest = self.invoke(extra=("--seats", "agy"))
         self.assertEqual(code, 1)
         self.assertFalse(manifest["complete"])
 
-    def test_grok_incomplete_response_is_failure(self):
+    def test_agy_incomplete_response_is_failure(self):
         for reason in ("max_tokens", "max_turn_requests", "cancelled", "refusal"):
             with self.subTest(reason=reason), patch.dict(os.environ, {"FAKE_STOP_REASON": reason}):
-                code, manifest = self.invoke(extra=("--seats", "grok"))
+                code, manifest = self.invoke(extra=("--seats", "agy"))
                 self.assertEqual(code, 1)
                 self.assertFalse(manifest["complete"])
                 shutil.rmtree(self.root / "output")
@@ -226,8 +233,8 @@ class RunnerTests(unittest.TestCase):
             panel.decode_json('```')
 
     def test_wrong_packet_is_not_a_complete_review(self):
-        with patch.dict(os.environ, {"FAKE_WRONG_ID": "grok"}):
-            code, manifest = self.invoke(extra=("--seats", "grok"))
+        with patch.dict(os.environ, {"FAKE_WRONG_ID": "agy"}):
+            code, manifest = self.invoke(extra=("--seats", "agy"))
         self.assertEqual(code, 1)
         self.assertIn("request_id", manifest["seats"][0]["error"])
 
@@ -268,12 +275,33 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((self.root / "output/manifest.json").read_bytes(), original)
 
     def test_rejects_invalid_panels_and_cross_family_models(self):
-        for seats in ([], ["sol", "sol"], ["auto"], ["opus", "sol", "grok", "sol"]):
+        for seats in ([], ["sol", "sol"], ["auto"], ["gr" + "ok"], ["opus", "sol", "agy", "sol"]):
             with self.subTest(seats=seats), self.assertRaises(ValueError):
-                panel.validate_report({"correctness": seats, "maintainability": ["grok"],
+                panel.validate_report({"correctness": seats, "maintainability": ["agy"],
                                        "rationale": "risk", "escalation_triggers": []}, "plan")
         with self.assertRaises(ValueError):
             panel.validate_model("sol", "gpt-6.2-astra")
+
+    def test_agy_model_availability_and_family(self):
+        with self.assertRaises(ValueError):
+            panel.validate_model("agy", "claude-opus-5")
+        with self.assertRaises(ValueError):
+            panel.validate_model("agy", "gemini-3-pro")
+        with self.assertRaises(panel.argparse.ArgumentTypeError):
+            panel.parse_seats("gr" + "ok")
+        with self.assertRaises(ValueError):
+            panel.check_auth("agy", self.root, "gemini-4-neon-missing")
+
+    def test_agy_missing_binary_names_login(self):
+        with patch.object(panel, "execute", side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(ValueError, "agy login"):
+                panel.check_auth("agy", self.root, "gemini-4-neon-high")
+
+    def test_agy_empty_response_is_failure(self):
+        with patch.dict(os.environ, {"FAKE_SHAPE": "empty"}):
+            code, manifest = self.invoke(extra=("--seats", "agy"))
+        self.assertEqual(code, 1)
+        self.assertFalse(manifest["complete"])
 
     def test_timeout_kills_descendants(self):
         marker = self.root / "orphan-marker"

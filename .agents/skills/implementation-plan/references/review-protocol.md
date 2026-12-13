@@ -1,6 +1,6 @@
 # Constructive refinement
 
-Use the subscription CLI helper and fresh sessions for Opus, Sol, and Grok, replacing any seat with exhausted subscription usage with a fresh native subagent under the [usage-limit fallback](panel.md#usage-limit-fallback). Each seat reviews the selected design regardless of which proposal won. Do not substitute for other failures, add an adversarial seat, or ask reviewers to defend an earlier proposal.
+Use the subscription CLI helper and fresh sessions for Opus, Sol, and agy, replacing any seat with exhausted subscription usage with a fresh native subagent under the [usage-limit fallback](panel.md#usage-limit-fallback). Each seat reviews the selected design regardless of which proposal won. Do not substitute for other failures, add an adversarial seat, or ask reviewers to defend an earlier proposal.
 
 ## Shared packet
 

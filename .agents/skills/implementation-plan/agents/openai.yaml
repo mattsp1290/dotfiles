@@ -1,4 +1,4 @@
 interface:
   display_name: "Implementation Plan"
-  short_description: "Compare Opus, Sol, and Grok implementation designs"
+  short_description: "Compare Opus, Sol, and agy implementation designs"
   default_prompt: "Use $implementation-plan to compare three subscription CLI proposals, select a design, and refine its implementation plan."

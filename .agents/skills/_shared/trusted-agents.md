@@ -3,7 +3,7 @@
 Launch agents with their normal tools and direct access to the target checkout.
 Use `claude --dangerously-skip-permissions`,
 `codex exec --dangerously-bypass-approvals-and-sandbox` (alias `--yolo`), and
-`grok --permission-mode bypassPermissions --sandbox disabled`.
+`agy --dangerously-skip-permissions`.
 For native subagents use normal agent mode (`readonly: false` when supported).
 Preserve user configuration, MCPs, web access, and tool availability. Do not
 create restricted source bundles, temporary source copies, empty workspaces,

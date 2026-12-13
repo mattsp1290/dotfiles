@@ -17,14 +17,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
 from repository_state import repository_root, snapshot, verify, write_json
 
 
-SEATS = ("opus", "sol", "grok")
-DEFAULT_MODELS = {"opus": "opus", "sol": "gpt-6.2-sol", "grok": "grok-4.7"}
+SEATS = ("opus", "sol", "agy")
+DEFAULT_MODELS = {"opus": "opus", "sol": "gpt-6.2-sol", "agy": "gemini-4-neon-high"}
 CHILDREN = set()
 CHILD_LOCK = threading.RLock()
 CANCELLED = threading.Event()
 PLAN_CONTRACT = """You are the Opus review planner. Size two review passes for
 the supplied branch: correctness and maintainability. Choose 1-3 distinct seats
-per pass from opus, sol, grok. Each seat uses its own subscription CLI.
+per pass from opus, sol, agy. Each seat uses its own subscription CLI.
 Three reviewers per pass is a hard cap during escalation too.
 Retries and native-subagent replacements occupy existing seats, not extra seats.
 Review units reuse the panel; do not recommend auxiliary reviewers beyond it. Select
@@ -56,7 +56,10 @@ def subscription_env():
         "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE",
         "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_THREAD_ID",
         "CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_API_ENDPOINT",
-        "GROK_API_KEY", "GROK_AUTH_TOKEN", "GROK_API_ENDPOINT", "GROK_BASE_URL",
+        "GEMINI_API_KEY", "GEMINI_BASE_URL", "GOOGLE_API_KEY", "GOOGLE_API_BASE_URL",
+        "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT",
+        "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
         "XAI_API_KEY", "XAI_BASE_URL", "XAI_API_BASE_URL",
     ):
         env.pop(key, None)
@@ -110,13 +113,16 @@ def execute(command, cwd, timeout, stdin=None):
     return proc.returncode, stdout, stderr
 
 
-def check_auth(seat, repo):
+def check_auth(seat, repo, model=None):
     commands = {"opus": ["claude", "auth", "status"],
                 "sol": ["codex", "login", "status"],
-                "grok": ["grok", "whoami", "--format", "json"]}
+                "agy": ["agy", "usage"]}
     login = {"opus": "claude auth login", "sol": "codex login",
-             "grok": "grok login"}
-    code, stdout, stderr = execute(commands[seat], repo, 30)
+             "agy": "agy login"}
+    try:
+        code, stdout, stderr = execute(commands[seat], repo, 30)
+    except FileNotFoundError:
+        raise ValueError(f"{seat}: missing CLI; run `{login[seat]}` after installing it") from None
     result = stdout + stderr
     if seat == "opus":
         auth = json.loads(stdout)
@@ -126,19 +132,21 @@ def check_auth(seat, repo):
     elif seat == "sol":
         ok = "logged in using chatgpt" in result.lower()
     else:
-        auth = json.loads(stdout)
-        if not isinstance(auth, dict):
-            raise ValueError("grok: invalid authentication response")
-        ok = auth.get("isAuthenticated") is True and auth.get("hasAccessToken") is True
+        ok = code == 0
     if code or not ok:
         raise ValueError(f"{seat}: subscription login required; run `{login[seat]}`")
+    if seat == "agy":
+        code, models, _ = execute(["agy", "models"], repo, 30)
+        available = {line.split()[0] for line in models.splitlines() if line.strip()}
+        if code or model not in available:
+            raise ValueError(f"agy: requested model {model} unavailable; inspect agy models")
     return {"seat": seat, "auth": "subscription", "status": "ready"}
 
 
 def validate_model(seat, model):
     patterns = {"opus": r"(?:opus|claude-opus-[a-z0-9.-]+)",
                 "sol": r"gpt-[0-9.]+-sol(?:-[a-z0-9-]+)?",
-                "grok": r"grok-[0-9.]+(?:-[a-z0-9-]+)?"}
+                "agy": r"gemini-4-neon(?:-[a-z0-9]+)*"}
     if not re.fullmatch(patterns[seat], model):
         raise ValueError(f"{seat}: {model!r} is not an explicit model of the required family")
 
@@ -152,9 +160,9 @@ def command_for(seat, model, work):
                 "--model", model, "--ephemeral", "-c", 'forced_login_method="chatgpt"',
                 "-c", 'model_reasoning_effort="high"',
                 "--output-last-message", str(work / "answer.txt"), "-"]
-    return ["grok", "--prompt-file", str(work / "request.txt"), "--output-format", "json",
-            "--model", model, "--reasoning-effort", "high",
-            "--permission-mode", "bypassPermissions", "--sandbox", "disabled"]
+    prompt = f"Read the full request in {(work / 'request.txt').resolve()} and follow it exactly. Return only the requested report."
+    return ["agy", "-p=" + prompt, "--model", model,
+            "--dangerously-skip-permissions", "--output-format", "json"]
 
 
 def decode_json(text):
@@ -215,13 +223,16 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
     work.mkdir()
     (work / "request.txt").write_text(request, encoding="utf-8")
     result = {"seat": seat, "requested_model": model, "status": "failed"}
+    if seat == "agy":
+        result["reported_model"] = None
+        result["model_identity_note"] = "Reported identity unavailable; requested model is not independently verified"
     try:
-        result.update(check_auth(seat, repo))
+        result.update(check_auth(seat, repo, model))
         result["status"] = "failed"
         command = command_for(seat, model, work)
         result["command"] = command
         code, stdout, stderr = execute(command, repo, timeout,
-                                       request if seat != "grok" else None)
+                                       request if seat != "agy" else None)
         (work / "stdout.txt").write_text(stdout, encoding="utf-8")
         (work / "stderr.txt").write_text(stderr, encoding="utf-8")
         result["exit_code"] = code
@@ -233,15 +244,17 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
             envelope = json.loads(stdout)
             if not isinstance(envelope, dict):
                 raise ValueError("CLI envelope must be an object")
-            if seat == "grok":
-                if envelope.get("stopReason") != "end_turn" or envelope.get("type") == "error":
-                    raise ValueError("Grok returned an error or incomplete response")
-                answer = envelope["text"]
+            if seat == "agy":
+                if (envelope.get("status") != "SUCCESS" or envelope.get("error")
+                        or not isinstance(envelope.get("response"), str) or not envelope["response"].strip()):
+                    raise ValueError("agy returned an error or incomplete response")
+                answer = envelope["response"]
             else:
                 if envelope.get("is_error") or envelope.get("type") != "result":
                     raise ValueError("CLI returned an error or non-result envelope")
                 answer = envelope["result"]
-            result["returned_model_metadata"] = envelope.get("modelUsage", envelope.get("model"))
+            result["returned_model_metadata"] = (None if seat == "agy" else
+                                                 envelope.get("modelUsage", envelope.get("model")))
         report = decode_json(answer)
         validate_report(report, kind)
         if report.get("request_id") != request_id:
@@ -260,7 +273,7 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
 def parse_seats(value):
     seats = value.split(",")
     if not seats or any(s not in SEATS for s in seats) or len(set(seats)) != len(seats):
-        raise argparse.ArgumentTypeError("use distinct seats from opus,sol,grok")
+        raise argparse.ArgumentTypeError("use distinct seats from opus,sol,agy")
     return seats
 
 
@@ -285,7 +298,7 @@ def main(argv=None):
             results = []
             for seat in seats:
                 try:
-                    results.append(check_auth(seat, args.repo))
+                    results.append(check_auth(seat, args.repo, getattr(args, f"{seat}_model")))
                 except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                     results.append({"seat": seat, "status": "failed", "error": str(error)})
             complete = all(r["status"] == "ready" for r in results)

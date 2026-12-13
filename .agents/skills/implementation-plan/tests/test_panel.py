@@ -20,17 +20,17 @@ FAKE = r'''#!PYTHON
 import json, os, pathlib, sys, time
 seat = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
-assert not any(k in os.environ for k in ('ANTHROPIC_API_KEY','OPENAI_API_KEY','CURSOR_API_KEY','GROK_API_KEY','XAI_API_KEY','XAI_BASE_URL'))
+assert not any(k in os.environ for k in ('ANTHROPIC_API_KEY','OPENAI_API_KEY','CURSOR_API_KEY','GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_GENAI_USE_VERTEXAI','GOOGLE_APPLICATION_CREDENTIALS','XAI_API_KEY','XAI_BASE_URL'))
 if args[-2:] == ['auth','status']:
  print(json.dumps({'loggedIn':True,'authMethod':'claude.ai'}))
 elif args[-2:] == ['login','status']:
  print('Logged in using ChatGPT')
-elif args == ['whoami', '--format', 'json']:
- print(json.dumps({'isAuthenticated':True,'hasAccessToken':not bool(os.getenv('TEST_API_AUTH'))}))
+elif args == ['usage']:
+ sys.exit(1 if os.getenv('TEST_API_AUTH') else 0)
 elif args[-1:] == ['--help']:
- print('--dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox --prompt-file --reasoning-effort --deny --permission-mode --no-subagents --no-memory --disable-web-search --print --model --verbose --ask-for-approval --skip-git-repo-check --ignore-user-config --ephemeral --sandbox --json --output-last-message --safe-mode --effort --tools --no-session-persistence --output-format')
+ print('--dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox --prompt --reasoning-effort --deny --permission-mode --no-subagents --no-memory --disable-web-search --print --model --verbose --ask-for-approval --skip-git-repo-check --ignore-user-config --ephemeral --sandbox --json --output-last-message --safe-mode --effort --tools --no-session-persistence --output-format', file=sys.stderr if seat == 'agy' else sys.stdout)
 elif args == ['models']:
- print('Default model: grok-4.7\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.6')
+ print('gemini-4-neon-high\ngemini-4-neon-low')
 else:
  if os.environ.get('TEST_FAIL_SEAT') == seat:
   print('quota exhausted', file=sys.stderr); sys.exit(7)
@@ -44,13 +44,17 @@ else:
  if seat == 'codex':
   assert '--dangerously-bypass-approvals-and-sandbox' in args
   assert '--sandbox' not in args
- if seat == 'grok':
-  assert args[args.index('--permission-mode')+1] == 'bypassPermissions'
-  assert args[args.index('--sandbox')+1] == 'disabled'
-  assert args[args.index('--reasoning-effort')+1] == 'high'
+ if seat == 'agy':
+  assert '--dangerously-skip-permissions' in args
+  assert '--sandbox' not in args
  if os.getenv('TEST_MUTATE') == seat:
   pathlib.Path('source.txt').write_text('changed by agent')
- prompt = pathlib.Path(args[args.index('--prompt-file')+1]).read_text() if seat == 'grok' else sys.stdin.read()
+ if seat == 'agy':
+  assert sys.stdin.read() == ''
+  assert args[0].startswith('-p=Read the full request in ')
+  prompt = pathlib.Path(args[0].split(' in ',1)[1].split(' and follow it exactly.',1)[0]).read_text()
+ else:
+  prompt = sys.stdin.read()
  result = 'proposal: ' + prompt
  if seat == 'codex':
   target = args[args.index('--output-last-message')+1]
@@ -61,7 +65,7 @@ else:
                     {'type':'result','result':result,
                      'modelUsage':{'claude-opus-5-5':{},'claude-haiku-5':{}}}]))
  else:
-  print(json.dumps({'text':result,'stopReason':'end_turn','modelUsage':{'grok-4.7':{}}}))
+  print(json.dumps({'response':result,'status':'SUCCESS'}))
 '''
 
 
@@ -78,7 +82,7 @@ class PanelTests(unittest.TestCase):
                         '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'fixture'], check=True)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
-        for name in ('claude', 'codex', 'grok'):
+        for name in ('claude', 'codex', 'agy'):
             path = self.bin / name
             path.write_text(FAKE.replace('#!PYTHON', '#!' + sys.executable))
             path.chmod(0o700)
@@ -86,7 +90,8 @@ class PanelTests(unittest.TestCase):
         self.prompt.write_bytes(b'literal `touch NO` $(touch NO) $HOME; preserve this text\r\n')
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                         ANTHROPIC_API_KEY='sentinel', OPENAI_API_KEY='sentinel',
-                        CURSOR_API_KEY='sentinel', GROK_API_KEY='sentinel',
+                        CURSOR_API_KEY='sentinel', GEMINI_API_KEY='sentinel', GOOGLE_API_KEY='sentinel',
+                        GOOGLE_GENAI_USE_VERTEXAI='1', GOOGLE_APPLICATION_CREDENTIALS='sentinel',
                         XAI_API_KEY='sentinel', XAI_BASE_URL='sentinel', TEST_REPO=str(self.root))
 
     def run_cli(self, *args, **env):
@@ -130,22 +135,22 @@ class PanelTests(unittest.TestCase):
     def test_partial_failure_is_not_success_and_retry_is_isolated(self):
         out = self.root / 'partial'
         run = self.run_cli('run', '--prompt', str(self.prompt), '--out', str(out),
-                           TEST_FAIL_SEAT='grok')
+                           TEST_FAIL_SEAT='agy')
         self.assertEqual(run.returncode, 1)
         states = {r['seat']: r['status'] for r in json.loads((out / 'manifest.json').read_text())}
-        self.assertEqual(states, {'opus':'complete','sol':'complete','grok':'failed'})
+        self.assertEqual(states, {'opus':'complete','sol':'complete','agy':'failed'})
         retry = self.root / 'retry'
-        run = self.run_cli('run', '--seat', 'grok', '--prompt', str(self.prompt), '--out', str(retry))
+        run = self.run_cli('run', '--seat', 'agy', '--prompt', str(self.prompt), '--out', str(retry))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertFalse((retry / 'opus').exists())
 
     def test_timeout_preserves_failure_evidence(self):
         out = self.root / 'timeout'
-        run = self.run_cli('run', '--seat', 'grok', '--timeout', '1',
+        run = self.run_cli('run', '--seat', 'agy', '--timeout', '1',
                            '--prompt', str(self.prompt), '--out', str(out),
-                           TEST_SLEEP_SEAT='grok')
+                           TEST_SLEEP_SEAT='agy')
         self.assertEqual(run.returncode, 1)
-        meta = json.loads((out / 'grok/metadata.json').read_text())
+        meta = json.loads((out / 'agy/metadata.json').read_text())
         self.assertEqual(meta['exit_code'], 124)
         self.assertEqual(meta['status'], 'failed')
 
@@ -153,7 +158,7 @@ class PanelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             panel.valid_model('sol', 'auto')
         with self.assertRaises(ValueError):
-            panel.parse_response('grok', '{"is_error":true}', self.root / 'none')
+            panel.parse_response('agy', '{"is_error":true}', self.root / 'none')
         run = self.run_cli('doctor', '--seat', 'sol', '--sol-model', 'opus')
         self.assertEqual(run.returncode, 1)
         self.assertIn('family', run.stdout)
@@ -166,16 +171,16 @@ class PanelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             panel.verify_reported_model('opus', 'opus', reported, usage)
         with self.assertRaises(ValueError):
-            panel.verify_reported_model('grok', 'grok-4.7', 'grok-4.6', [])
+            panel.verify_reported_model('agy', 'gemini-4-neon-high', 'gemini-4-neon-low', [])
 
     def test_interrupt_stops_child_and_records_failure(self):
         for interrupt in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=interrupt):
                 out = self.root / ('interrupt-' + str(interrupt))
                 marker = self.root / ('started-' + str(interrupt))
-                proc = subprocess.Popen([sys.executable, str(SCRIPT), 'run', '--seat', 'grok',
+                proc = subprocess.Popen([sys.executable, str(SCRIPT), 'run', '--seat', 'agy',
                                          '--prompt', str(self.prompt), '--out', str(out)],
-                                        env=dict(self.env, TEST_SLEEP_SEAT='grok',
+                                        env=dict(self.env, TEST_SLEEP_SEAT='agy',
                                                  TEST_STARTED=str(marker)),
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
@@ -186,7 +191,7 @@ class PanelTests(unittest.TestCase):
                     proc.send_signal(interrupt)
                     stdout, stderr = proc.communicate(timeout=5)
                     self.assertEqual(proc.returncode, 1, stdout + stderr)
-                    meta = json.loads((out / 'grok/metadata.json').read_text())
+                    meta = json.loads((out / 'agy/metadata.json').read_text())
                     self.assertEqual(meta['status'], 'failed')
                     self.assertNotEqual(meta['exit_code'], 0)
                     with self.assertRaises(ProcessLookupError):
@@ -208,29 +213,42 @@ class PanelTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 panel.parse_response('opus', malformed, self.root / 'none')
 
-    def test_grok_json_identity_and_result(self):
-        raw = json.dumps({'text':'constructive review', 'stopReason':'end_turn',
-                          'modelUsage':{'grok-4.7':{}}})
-        result, reported, usage = panel.parse_response('grok', raw, self.root / 'none')
+    def test_agy_json_identity_and_result(self):
+        raw = json.dumps({'response':'constructive review', 'status':'SUCCESS',
+                          'model':'claude-opus-5'})
+        result, reported, usage = panel.parse_response('agy', raw, self.root / 'none')
         self.assertEqual(result, 'constructive review')
-        panel.verify_reported_model('grok', 'grok-4.7', reported, usage)
-        with self.assertRaises(ValueError):
-            panel.verify_reported_model('grok', 'grok-4.6', reported, usage)
+        self.assertIsNone(reported)
+        self.assertEqual(usage, [])
+        panel.verify_reported_model('agy', 'gemini-4-neon-high', reported, usage)
 
-    def test_grok_incomplete_and_error_responses_are_rejected(self):
-        for reason in ('max_tokens', 'max_turn_requests', 'cancelled', 'refusal', None):
-            with self.subTest(reason=reason), self.assertRaises(ValueError):
-                panel.parse_response('grok', json.dumps({'text':'partial', 'stopReason':reason}), self.root / 'none')
+    def test_agy_incomplete_and_error_responses_are_rejected(self):
+        for status in ('ERROR', 'CANCELLED', None):
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                panel.parse_response('agy', json.dumps({'response':'partial', 'status':status}), self.root / 'none')
+        for response in ('', '   ', None, []):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                panel.parse_response('agy', json.dumps({'response':response, 'status':'SUCCESS'}), self.root / 'none')
         with self.assertRaises(ValueError):
-            panel.parse_response('grok', '{"type":"error","message":"failed"}', self.root / 'none')
+            panel.parse_response('agy', json.dumps({'response':'text', 'status':'SUCCESS', 'error':'failed'}), self.root / 'none')
 
-    def test_grok_requires_subscription_and_available_model(self):
-        run = self.run_cli('doctor', '--seat', 'grok', TEST_API_AUTH='1')
+    def test_agy_requires_subscription_and_available_model(self):
+        run = self.run_cli('doctor', '--seat', 'agy', TEST_API_AUTH='1')
         self.assertEqual(run.returncode, 1)
-        self.assertIn('subscription login not verified', run.stdout)
-        run = self.run_cli('doctor', '--seat', 'grok', '--grok-model', 'grok-4.7-high')
+        self.assertIn('agy login', run.stdout)
+        run = self.run_cli('doctor', '--seat', 'agy', '--agy-model', 'gemini-4-neon-missing')
         self.assertEqual(run.returncode, 1)
         self.assertIn('unavailable', run.stdout)
+        for model in ('claude-opus-5', 'gemini-3-pro'):
+            with self.assertRaises(ValueError):
+                panel.valid_model('agy', model)
+        run = self.run_cli('doctor', '--seat', 'gr' + 'ok')
+        self.assertNotEqual(run.returncode, 0)
+
+    def test_agy_missing_binary_names_login(self):
+        with patch.object(panel.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(ValueError, 'agy login'):
+                panel.binary('agy')
 
     def test_cancellation_prevents_later_launches(self):
         panel.STOP.set()
