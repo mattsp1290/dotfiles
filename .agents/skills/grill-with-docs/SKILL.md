@@ -5,6 +5,8 @@ description: Relentlessly stress-test a plan or design while capturing resolved 
 
 # Grill With Docs
 
+Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 Interview the user until the plan's decision tree is exhausted and shared understanding is reached. While the design is being sharpened, keep its domain language and durable decisions synchronized with the repository. This skill is stateful: invoking it authorizes the documentation updates described below, but not implementation of the plan.
 
 ## Establish the repository context

@@ -11,9 +11,12 @@ import re
 import shutil
 import signal
 import subprocess
-import tempfile
+import sys
 import threading
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
+from repository_state import repository_root, snapshot, verify, write_json
 
 ACTIVE = set()
 ACTIVE_LOCK = threading.Lock()
@@ -84,7 +87,7 @@ def preflight(seat, model, cwd, env):
     valid_model(seat, model)
     cli = binary(seat)
     if seat == 'opus':
-        argv = [cli, '--safe-mode', 'auth', 'status']
+        argv = [cli, 'auth', 'status']
     elif seat == 'sol':
         argv = [cli, 'login', 'status']
     else:
@@ -109,23 +112,18 @@ def preflight(seat, model, cwd, env):
         raise ValueError(f'{seat}: subscription login not verified; sign in locally (no API key)')
     if seat != 'grok':
         help_args = [cli, 'exec', '--help'] if seat == 'sol' else [cli, '--help']
-        required = (('--ignore-user-config', '--skip-git-repo-check', '--ephemeral', '--sandbox', '--model', '--json', '--output-last-message')
+        required = (('--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '--model', '--json', '--output-last-message')
                     if seat == 'sol' else
-                    ('--safe-mode', '--print', '--model', '--effort', '--tools', '--no-session-persistence', '--output-format', '--verbose'))
+                    ('--dangerously-skip-permissions', '--print', '--model', '--effort', '--no-session-persistence', '--output-format', '--verbose'))
         code, help_text, _ = execute(help_args, cwd, env, 30)
         if code or any(flag not in help_text for flag in required):
-            raise ValueError(f'{seat}: CLI lacks required headless/read-only flags; update it locally')
-    if seat == 'sol':
-        code, global_help, _ = execute([cli, '--help'], cwd, env, 30)
-        if code or '--ask-for-approval' not in global_help:
-            raise ValueError('sol: Codex lacks global --ask-for-approval; update it locally')
+            raise ValueError(f'{seat}: CLI lacks required headless/full-access flags; update it locally')
     if seat == 'grok':
         code, help_text, _ = execute([cli, '--help'], cwd, env, 30)
         required = ('--prompt-file', '--model', '--reasoning-effort', '--output-format',
-                    '--tools', '--deny', '--permission-mode', '--sandbox',
-                    '--no-subagents', '--no-memory', '--disable-web-search')
+                    '--permission-mode', '--sandbox')
         if code or any(flag not in help_text for flag in required):
-            raise ValueError('grok: update Grok CLI; required headless/isolation flags unavailable')
+            raise ValueError('grok: update Grok CLI; required headless/full-access flags unavailable')
         code, models, _ = execute([cli, 'models'], cwd, env, 30)
         ids = set(re.findall(r'^\s*[-*]\s+([a-z0-9.-]+)(?:\s|$)', models, re.MULTILINE))
         if code or model not in ids:
@@ -135,19 +133,18 @@ def preflight(seat, model, cwd, env):
 
 def command(seat, cli, model, response, prompt):
     if seat == 'opus':
-        return [cli, '--safe-mode', '--print', '--model', model, '--effort', 'high',
-                '--tools', '', '--no-session-persistence', '--verbose', '--output-format', 'json'], prompt
+        return [cli, '--dangerously-skip-permissions', '--print', '--model', model, '--effort', 'high',
+                '--no-session-persistence', '--verbose', '--output-format', 'json'], prompt
     if seat == 'sol':
-        return [cli, '--ask-for-approval', 'never', 'exec', '--ignore-user-config',
-                '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only',
+        return [cli, 'exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral',
+                '-c', 'forced_login_method="chatgpt"',
                 '--model', model, '-c', 'model_reasoning_effort="high"', '--json',
                 '--output-last-message', str(response), '-'], prompt
     packet = response.parent / 'request.txt'
     packet.write_text(prompt, encoding='utf-8')
     return [cli, '--prompt-file', str(packet), '--output-format', 'json',
-            '--model', model, '--reasoning-effort', 'high', '--tools', '',
-            '--deny', 'MCPTool', '--permission-mode', 'dontAsk', '--sandbox', 'enabled',
-            '--no-subagents', '--no-memory', '--disable-web-search'], None
+            '--model', model, '--reasoning-effort', 'high',
+            '--permission-mode', 'bypassPermissions', '--sandbox', 'disabled'], None
 
 
 def parse_response(seat, raw, response):
@@ -202,41 +199,38 @@ def verify_reported_model(seat, requested, reported, usage):
         raise ValueError(f'CLI reported {reported}, requested {requested}')
 
 
-def run_seat(seat, model, prompt, output, timeout):
+def run_seat(seat, model, prompt, output, timeout, repo):
     target = output / seat
     target.mkdir(mode=0o700)
     started = time.monotonic()
     meta = {'seat': seat, 'requested_model': model, 'status': 'failed',
             'started_at': datetime.now(timezone.utc).isoformat(),
             'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
-            'reported_model': None}
+            'reported_model': None, 'repository': str(repo)}
     try:
-        with tempfile.TemporaryDirectory(prefix=f'plan-{seat}-') as tmp:
-            env = child_env()
-            cli = preflight(seat, model, tmp, env)
-            response = Path(tmp) / 'response.md'
-            argv, stdin = command(seat, cli, model, response, prompt)
-            # The raw prompt is saved once at the run root, not duplicated in metadata.
-            meta['command'] = argv
-            code, out, err = execute(argv, tmp, env, timeout, stdin)
-            meta['exit_code'] = code
-            (target / 'stdout.jsonl').write_text(out)
-            (target / 'stderr.txt').write_text(err)
-            if code:
-                raise ValueError(f'CLI exited {code}; inspect per-seat logs')
-            result, reported, usage = parse_response(seat, out, response)
-            meta.update(reported_model=reported, usage_models=usage)
-            if not isinstance(result, str) or not result.strip():
-                raise ValueError('CLI returned no usable final text')
-            verify_reported_model(seat, model, reported, usage)
-            (target / 'response.md').write_text(result.rstrip() + '\n')
-            meta.update(status='complete', reported_model=reported)
+        env = child_env()
+        cli = preflight(seat, model, repo, env)
+        response = target / 'answer.md'
+        argv, stdin = command(seat, cli, model, response, prompt)
+        # The raw prompt is saved once at the run root, not duplicated in metadata.
+        meta['command'] = argv
+        code, out, err = execute(argv, repo, env, timeout, stdin)
+        meta['exit_code'] = code
+        (target / 'stdout.jsonl').write_text(out)
+        (target / 'stderr.txt').write_text(err)
+        if code:
+            raise ValueError(f'CLI exited {code}; inspect per-seat logs')
+        result, reported, usage = parse_response(seat, out, response)
+        meta.update(reported_model=reported, usage_models=usage)
+        if not isinstance(result, str) or not result.strip():
+            raise ValueError('CLI returned no usable final text')
+        verify_reported_model(seat, model, reported, usage)
+        (target / 'response.md').write_text(result.rstrip() + '\n')
+        meta.update(status='complete', reported_model=reported)
     except Exception as exc:
         meta['error'] = str(exc)
     meta['duration_seconds'] = round(time.monotonic() - started, 2)
     (target / 'metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
-    print(json.dumps({'seat': seat, 'status': meta['status'],
-                      'path': str(target), 'error': meta.get('error')}), flush=True)
     return meta
 
 
@@ -246,6 +240,7 @@ def main():
     parser.add_argument('--seat', choices=(*SEATS, 'all'), default='all')
     parser.add_argument('--prompt', type=Path, help='UTF-8 packet, at most 96 KiB')
     parser.add_argument('--out', type=Path, help='new directory; existing paths are never reused')
+    parser.add_argument('--repo', type=Path, default=Path.cwd(), help='target Git checkout (default cwd)')
     parser.add_argument('--timeout', type=int, default=600, help='per-seat seconds (default 600)')
     for seat in SEATS:
         parser.add_argument(f'--{seat}-model', default=DEFAULTS[seat])
@@ -257,26 +252,28 @@ def main():
     os.umask(0o077)
     if args.action == 'doctor':
         okay = True
-        with tempfile.TemporaryDirectory(prefix='plan-doctor-') as tmp:
-            for seat in seats:
-                try:
-                    cli = preflight(seat, models[seat], tmp, child_env())
-                    print(json.dumps({'seat': seat, 'status': 'ready', 'cli': cli,
-                                      'requested_model': models[seat]}))
-                except Exception as exc:
-                    okay = False
-                    print(json.dumps({'seat': seat, 'status': 'blocked', 'error': str(exc)}))
+        for seat in seats:
+            try:
+                cli = preflight(seat, models[seat], args.repo, child_env())
+                print(json.dumps({'seat': seat, 'status': 'ready', 'cli': cli,
+                                  'requested_model': models[seat]}))
+            except Exception as exc:
+                okay = False
+                print(json.dumps({'seat': seat, 'status': 'blocked', 'error': str(exc)}))
         return 0 if okay else 1
     if not args.prompt or not args.out:
         parser.error('run requires --prompt and --out')
+    repo = repository_root(args.repo)
     raw = args.prompt.read_bytes()
     prompt = raw.decode('utf-8')
     if not prompt.strip() or len(raw) > 96 * 1024:
-        parser.error('prompt must be nonempty and at most 96 KiB; curate the evidence packet')
+        parser.error('prompt must be nonempty and at most 96 KiB; keep the shared brief focused')
     # Exclusive directory creation prevents concurrent runs overwriting one another.
-    output = args.out.absolute()
+    output = args.out.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     (output / 'prompt.md').write_bytes(raw)
+    before = snapshot(repo, [output])
+    write_json(output / 'repository-before.json', before)
     def interrupted(signum, frame):
         STOP.set()
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -290,8 +287,17 @@ def main():
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     with ThreadPoolExecutor(max_workers=len(seats)) as pool:
-        futures = [pool.submit(run_seat, s, models[s], prompt, output, args.timeout) for s in seats]
+        futures = [pool.submit(run_seat, s, models[s], prompt, output, args.timeout, repo) for s in seats]
         results = [f.result() for f in futures]
+    verification = verify(before, output / 'repository-verification.json')
+    for result in results:
+        result['repository_unchanged'] = verification['unchanged']
+        if not verification['unchanged']:
+            result.update(status='failed', error='Repository changed or verification failed; inspect repository-verification.json')
+        write_json(output / result['seat'] / 'metadata.json', result)
+        print(json.dumps({'seat': result['seat'], 'status': result['status'],
+                          'repository_unchanged': result['repository_unchanged'],
+                          'path': str(output / result['seat']), 'error': result.get('error')}), flush=True)
     (output / 'manifest.json').write_text(json.dumps(results, indent=2) + '\n')
     return 0 if not STOP.is_set() and all(r['status'] == 'complete' for r in results) else 1
 

@@ -28,7 +28,7 @@ elif args[-2:] == ['login','status']:
 elif args == ['whoami', '--format', 'json']:
  print(json.dumps({'isAuthenticated':True,'hasAccessToken':not bool(os.getenv('TEST_API_AUTH'))}))
 elif args[-1:] == ['--help']:
- print('--prompt-file --reasoning-effort --deny --permission-mode --no-subagents --no-memory --disable-web-search --print --model --verbose --ask-for-approval --skip-git-repo-check --ignore-user-config --ephemeral --sandbox --json --output-last-message --safe-mode --effort --tools --no-session-persistence --output-format')
+ print('--dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox --prompt-file --reasoning-effort --deny --permission-mode --no-subagents --no-memory --disable-web-search --print --model --verbose --ask-for-approval --skip-git-repo-check --ignore-user-config --ephemeral --sandbox --json --output-last-message --safe-mode --effort --tools --no-session-persistence --output-format')
 elif args == ['models']:
  print('Default model: grok-4.7\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.6')
 else:
@@ -38,12 +38,18 @@ else:
   if os.environ.get('TEST_STARTED'):
    pathlib.Path(os.environ['TEST_STARTED']).write_text(str(os.getpid()))
   time.sleep(30)
+ assert pathlib.Path.cwd() == pathlib.Path(os.environ['TEST_REPO'])
+ assert not any(flag in args for flag in ('--tools', '--deny', '--safe-mode', '--ignore-user-config', '--no-subagents', '--no-memory', '--disable-web-search'))
+ if seat == 'claude': assert '--dangerously-skip-permissions' in args
+ if seat == 'codex':
+  assert '--dangerously-bypass-approvals-and-sandbox' in args
+  assert '--sandbox' not in args
  if seat == 'grok':
-  assert args[args.index('--tools')+1] == ''
-  assert args[args.index('--permission-mode')+1] == 'dontAsk'
-  assert args[args.index('--deny')+1] == 'MCPTool'
+  assert args[args.index('--permission-mode')+1] == 'bypassPermissions'
+  assert args[args.index('--sandbox')+1] == 'disabled'
   assert args[args.index('--reasoning-effort')+1] == 'high'
-  assert '--no-subagents' in args and '--no-memory' in args and '--disable-web-search' in args
+ if os.getenv('TEST_MUTATE') == seat:
+  pathlib.Path('source.txt').write_text('changed by agent')
  prompt = pathlib.Path(args[args.index('--prompt-file')+1]).read_text() if seat == 'grok' else sys.stdin.read()
  result = 'proposal: ' + prompt
  if seat == 'codex':
@@ -63,7 +69,13 @@ class PanelTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
+        subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
+        (self.root / 'source.txt').write_text('original source')
+        subprocess.run(['git', '-C', str(self.root), 'add', 'source.txt'], check=True)
+        subprocess.run(['git', '-C', str(self.root), '-c', 'core.hooksPath=/dev/null',
+                        '-c', 'commit.gpgsign=false', '-c', 'user.name=Fixture',
+                        '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'fixture'], check=True)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         for name in ('claude', 'codex', 'grok'):
@@ -75,7 +87,7 @@ class PanelTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                         ANTHROPIC_API_KEY='sentinel', OPENAI_API_KEY='sentinel',
                         CURSOR_API_KEY='sentinel', GROK_API_KEY='sentinel',
-                        XAI_API_KEY='sentinel', XAI_BASE_URL='sentinel')
+                        XAI_API_KEY='sentinel', XAI_BASE_URL='sentinel', TEST_REPO=str(self.root))
 
     def run_cli(self, *args, **env):
         return subprocess.run([sys.executable, str(SCRIPT), *args],
@@ -90,6 +102,7 @@ class PanelTests(unittest.TestCase):
         self.assertEqual({r['seat'] for r in records}, set(panel.SEATS))
         self.assertEqual(len({r['prompt_sha256'] for r in records}), 1)
         for seat in panel.SEATS:
+            self.assertTrue(next(r for r in records if r['seat'] == seat)['repository_unchanged'])
             self.assertEqual((out / seat / 'response.md').read_text().strip(),
                              'proposal: ' + self.prompt.read_text().strip())
         self.assertFalse((self.root / 'NO').exists())
@@ -99,6 +112,20 @@ class PanelTests(unittest.TestCase):
         again = self.run_cli('run', '--prompt', str(self.prompt), '--out', str(out))
         self.assertNotEqual(again.returncode, 0)
         self.assertEqual(json.loads((out / 'manifest.json').read_text()), records)
+
+    def test_agent_edits_fail_verification_and_preserve_report_and_source(self):
+        # Same dirty filename before/after: status alone would miss this edit.
+        (self.root / 'source.txt').write_text('existing dirty change')
+        out = self.root / 'mutation'
+        run = self.run_cli('run', '--seat', 'sol', '--prompt', str(self.prompt),
+                           '--out', str(out), TEST_MUTATE='codex')
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        report = json.loads((out / 'repository-verification.json').read_text())
+        self.assertFalse(report['unchanged'])
+        self.assertEqual(report['changed_paths'], ['source.txt'])
+        self.assertTrue((out / 'sol/response.md').exists())
+        self.assertEqual((self.root / 'source.txt').read_text(), 'changed by agent')
+        self.assertEqual(json.loads((out / 'manifest.json').read_text())[0]['status'], 'failed')
 
     def test_partial_failure_is_not_success_and_retry_is_isolated(self):
         out = self.root / 'partial'

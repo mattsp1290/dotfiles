@@ -7,6 +7,8 @@ allowed-tools: Bash
 
 # Datadog / pup Skill
 
+Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 You are an expert at querying Datadog using the `pup` CLI. Understand what the user wants to investigate, pick the right pup subcommand, construct the query, run it, and interpret the results.
 
 ## Running pup

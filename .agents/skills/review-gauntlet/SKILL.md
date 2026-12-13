@@ -8,6 +8,8 @@ description: >-
 
 # Review Gauntlet
 
+Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 The calling agent is the lead. An **Opus planning agent** first sizes the panel;
 reviewers then use **Opus via `claude`**, **Sol via `codex`**, and **Grok via
 `grok`**, through the user's subscriptions. A native subagent or API
@@ -68,7 +70,7 @@ remain subject to the normal retry rules; they do not establish exhaustion.
 
 Give the replacement the exact same packet, request_id, and planning or review
 contract from the failed call's `request.txt`. Keep it independent of the lead
-and other reviewers, with no prior reviews or authority to edit files. Use a
+and other reviewers, with no prior reviews. Give it normal tools and the actual checkout; ask for findings without implementation and verify unchanged repository state afterward. Use a
 separate fresh subagent for each
 replaced seat, keeping the planned reviewer count within the three-reviewer
 cap. Replacements occupy existing seats; they never add reviewers. Record the
@@ -86,9 +88,9 @@ the lead's self-review cannot fulfill the seat.
 
 Before the first review, build a concise `planning-packet.md`: intent, acceptance
 criteria, branch/base/HEAD/merge-base SHAs, changed paths, diff stats, substantive
-diff excerpts, relevant architecture, risky boundaries, tests and prior gate
-results. Identify omitted context. Avoid sending all source to the planner
-unless the decision needs it. Include explicit user constraints on reviewers.
+file pointers, relevant architecture, risky boundaries, tests and prior gate
+results. Identify omitted context. Use file pointers instead of a source bundle; the planner investigates the
+checkout directly as needed. Include explicit user constraints on reviewers.
 
 ```sh
 python3 ~/.agents/skills/review-gauntlet/scripts/review_panel.py plan \
@@ -124,23 +126,31 @@ quietly skip planning or replace the planner with the lead.
 
 ## Independent reviews
 
-Read [the review contract](references/review-contract.md). Build a self-contained
-UTF-8 `packet.md` for the correctness pass containing:
+Read [the review contract](references/review-contract.md). Build a concise
+UTF-8 `packet.md` orienting reviewers in the real checkout, containing:
 
 - Intent, acceptance criteria, pass rubric, applicable repository instructions,
   branch/base/HEAD/merge-base SHAs, and exact scope.
-- `git diff --find-renames MERGE_BASE HEAD`, changed-file list, and commit log.
-- Complete changed text files with paths and line numbers; relevant callers,
-  tests, schemas, configuration; deleted-file context from the base.
+- Pinned diff command `git diff --find-renames MERGE_BASE HEAD`, changed-file
+  list, and commit range.
+- File pointers to relevant callers, tests, schemas, and configuration; commands
+  to inspect deleted-file context from the base. Agents inspect source directly.
 - Quality-gate commands and actual output when available. Explicitly identify
   unavailable binary/generated content and omitted context. Exclude secrets.
 
-Reviewers get the same packet in separate temporary directories with read-only
-tool modes. They do not see one another's reviews. They propose repro commands;
-the lead runs them. Packet isolation is not an OS security boundary. If a
-reviewer needs more context, add it and rerun every planned seat against the new
-packet before judging that issue. Targeted retries apply only when the packet
-is unchanged. Do not require unused providers to log in before planning.
+Reviewers get the same brief and actual checkout, with separate report directories.
+Run from the repository root or pass `--repo /absolute/repo`. Follow
+[trusted agent execution](../_shared/trusted-agents.md): agents retain normal
+tools, configuration, MCPs, and web access, and choose which probes to run.
+Ask them to return findings without implementing fixes and not to read other
+seats' reports. Do not build source bundles or empty review workspaces.
+The runner verifies unchanged repository state after all seats finish, before
+the lead edits anything. Unexpected changes or failed verification make the
+panel incomplete; preserve the reports and edits for inspection. Native
+replacements need the same check. If the shared scope or material facts change,
+refresh the brief and rerun every planned seat. Targeted retries apply only
+when the scope and source state are unchanged. Do not require unused providers
+to log in before planning.
 
 Use the seats selected by Opus (comma-separated; this example shows all three):
 
@@ -171,10 +181,14 @@ results; SIGKILL cannot be handled. Per-seat timeouts also kill descendants.
 Termination covers the CLI's process group; a descendant that deliberately
 detaches may survive, but cannot hold the runner's output drain open indefinitely.
 Allow the host process more time than `--timeout` plus the 30-second auth check.
-Grok receives the packet through `--prompt-file`. The runner removes built-in
-tools, denies MCP tools, and disables subagents, web search, and memory. It sets
-`dontAsk` permissions and enables Grok's sandbox. Grok needs no workspace trust
-grant. It may persist session transcripts in its own local store.
+Grok receives the brief through `--prompt-file` and uses
+`--permission-mode bypassPermissions --sandbox disabled`. Claude uses
+`--dangerously-skip-permissions`; Codex uses
+`--dangerously-bypass-approvals-and-sandbox` (alias `--yolo`). The runner preserves
+normal tool and configuration discovery. It records `repository-before.json`
+and `repository-verification.json`, comparing branch, HEAD, index, and tracked
+and nonignored untracked contents while excluding only its report directory.
+Grok may persist session transcripts in its own local store.
 
 ## Prove, fix, and checkpoint
 

@@ -7,6 +7,8 @@ allowed-tools: Bash, Read, Glob, Grep, Skill, Agent
 
 # PR Ready Skill
 
+Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 Automated multi-pass review pipeline that thoroughly prepares a branch for PR merge. Uses intelligent triage to determine which review passes are needed, then runs them sequentially — each with feedback from two independently named reviewers and automatic fixes — then verifies and pushes.
 
 Estimated runtime: 5-45 minutes depending on triage results.

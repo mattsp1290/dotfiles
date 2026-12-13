@@ -7,6 +7,8 @@ allowed-tools: Bash, Read, Write, Glob, Grep, Agent
 
 # Code Review Skill
 
+Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 Generate a thorough code review of the current branch compared to the base branch, using two independent reviewer subagents in parallel. Reviews are written to `./reviews/<change-name>/<reviewer-slug>/`.
 
 ## Base Branch Resolution
@@ -80,15 +82,14 @@ Write `./reviews/<change-name>/manifest.json`:
 
 ### 3. Launch parallel reviews
 
-Launch BOTH reviews simultaneously in a single message with two Agent tool calls.
+Capture repository state after creating the manifest, excluding only this run's `./reviews/<change-name>/` artifact directory. Launch BOTH reviews simultaneously in a single message with two native agent calls in normal agent mode. Give both the repository root and file pointers so they can investigate directly with any needed tools; ask them to write only their review reports.
 
 #### 3a. First reviewer
 
 Launch an Agent with `model: opus` containing:
 
 - The assigned reviewer display name, role, and slug from `manifest.json`
-- The full diff
-- The full content of each changed file
+- The repository root, pinned diff command, and changed-file paths
 - The output directory path: `./reviews/<change-name>/<reviewer-slug-a>/`
 - The review file format specification (section 3c below)
 
@@ -100,8 +101,7 @@ Launch a second Agent with `model: opus` — same structure as 3a but with a dif
 
 - Add this at the top: "You are a second independent code reviewer. Do not mirror the first reviewer — bring your own judgment. Focus on aspects that are easy to overlook: subtle logic errors, missing edge cases, implicit assumptions, and long-term maintainability."
 - The assigned reviewer display name, role, and slug from `manifest.json`
-- The full diff
-- The full content of each changed file
+- The repository root, pinned diff command, and changed-file paths
 - The output directory path: `./reviews/<change-name>/<reviewer-slug-b>/`
 - The review file format specification (section 3c below)
 
@@ -160,7 +160,7 @@ Each item should be self-contained enough that `/fix-review` can act on it witho
 
 ### 4. Verify and finish
 
-After both reviews complete:
+After both reviews complete, verify the saved repository state before proceeding. If source, branch, HEAD, or index changed, preserve the edits and reports and mark the review incomplete. Then:
 
 1. Verify that both output directories contain the expected 5 files. If either is missing files, note which are missing.
 2. Read `00-overview.md` from each reviewer to get their verdicts.

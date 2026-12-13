@@ -7,6 +7,8 @@ allowed-tools: Bash, Read, Write, Edit, Glob, Grep, Agent
 
 # /new-project -- Interactive New Project Planner
 
+Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 You are helping the user plan a new project using the template below. Your job is to walk through each placeholder section, collect answers interactively, and produce a completed prompt file.
 
 ## Setup
@@ -112,7 +114,7 @@ The loop spans multiple `Bash` invocations and user turns. Each `Bash` call is a
 3. Check for pre-existing `/tmp/plan-review-state-<FRESH_KEY>.json`. On (extremely unlikely) collision, regenerate the random suffix up to 3 times; after 3 collisions, print the corrupt-state abort message and give up.
 4. Initialize the state file with the schema above.
 5. Write the **first-turn review prompt** (template at bottom of this phase) to `/tmp/review-prompt-<FRESH_KEY>.txt`. Inline the full current contents of `docs/prompts/<kebab>.md` verbatim at the designated slot. Do not overwrite the JSON state file with prompt text.
-6. Spawn two read-only subagents in parallel using the prompt file contents. Each subagent must return exactly `APPROVED` or a numbered concern list matching the template, with no file edits.
+6. Spawn two subagents in normal agent mode with real checkout access in parallel using the prompt file contents. Each subagent must return exactly `APPROVED` or a numbered concern list matching the template, with no file edits.
 7. Reconcile their responses into a single concern list. If both return `APPROVED`, proceed to the signoff gate. If either returns concerns, store the merged concerns in `pending_concerns` with source labels and set `phase: "processing_concerns"`.
 8. Show the reconciled response verbatim to the user and print `[Round <ROUND>/3]`. Save the raw reconciled text to `last_raw_response` in the state file.
 9. If either response is malformed, either (a) interpret it conservatively as concerns when the intent is clear, (b) ask the user to paste a corrected response in the expected format, or (c) exit the review loop and report that the plan file is saved but review did not complete.
@@ -145,9 +147,9 @@ Substitute the phrase **new project** for the `[big change | new project]` marke
 **First-turn template** (write to `/tmp/review-prompt-<FRESH_KEY>.txt`):
 
 ```
-You are critiquing a planning document. Your tools are denied by the enclosing
-config — respond with TEXT only. Do not attempt file edits. Do not propose
-rewrites of the plan.
+You are critiquing a planning document. Use the actual checkout and whichever
+tools or probes you need. Return your findings as text without editing files
+or implementing changes. Do not propose rewrites of the plan.
 
 The plan below will later drive an autonomous agent to generate a Beans task
 graph for a new project. Your job is to catch gaps BEFORE task creation.

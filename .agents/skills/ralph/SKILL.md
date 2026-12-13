@@ -7,6 +7,8 @@ allowed-tools: Bash, Read, Write, Edit, Glob, Grep, Agent
 
 # /ralph -- Autonomous development loop with per-iteration review + merge
 
+Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 Work autonomously using the Ralph iteration protocol. Each iteration is a short-lived branch off `$RALPH_MAIN_BRANCH`, gated by `/review` and `/fix-review`, then merged back with `--no-ff`.
 
 ## Arguments

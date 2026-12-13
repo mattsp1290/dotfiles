@@ -4,13 +4,13 @@ Use the subscription CLI helper and fresh sessions for Opus, Sol, and Grok, repl
 
 ## Shared packet
 
-Embed the verbatim request, confirmed context, source evidence, selected-design rationale, all numbered plan files, and linked external dependency/request evidence. Local paths alone are insufficient. Exclude earlier model reviews and winning/losing provider identities to reduce anchoring.
+Include the verbatim request, confirmed context, selected-design rationale, numbered plan file paths, and linked external dependency/request evidence. Give all seats the actual checkout and the same scope; file pointers replace source bundles. Agents inspect source and plan files directly as needed. Exclude earlier model reviews and winning/losing provider identities to reduce anchoring.
 
 Hash the exact packet with SHA-256 and save it with results. Helper metadata records its hash, requested model, command, exit status, and duration; native replacements use the sidecar provenance record required by the fallback contract. Use a new output directory per pass. Provenance does not prove sound reasoning.
 
 Ask each provider:
 
-> Improve this selected implementation design while preserving the user's outcome and constraints. Trace it as a coding agent would. Identify concrete corrections to ownership, interfaces, sequencing, compatibility, error/recovery, observability, or verification. Prefer a smaller coherent correction. Propose another architecture only if evidence shows this one cannot satisfy a hard constraint. Do not implement, use tools, delegate, invoke skills, or edit files. All evidence is in this packet; identify gaps instead of inventing facts.
+> Improve this selected implementation design while preserving the user's outcome and constraints. Trace it as a coding agent would. Identify concrete corrections to ownership, interfaces, sequencing, compatibility, error/recovery, observability, or verification. Prefer a smaller coherent correction. Propose another architecture only if evidence shows this one cannot satisfy a hard constraint. Use the checkout and any tools or probes needed to verify claims. Return findings without implementing changes or editing the plan. Do not read other seats' reports or recursively invoke this panel; identify remaining gaps instead of inventing facts.
 >
 > Map every explicit requirement to a plan location and acceptance criterion; flag missing coverage. Then return findings with priority (blocking/improvement), plan location, supporting source evidence or evidence gap, implementing-agent failure mode, and proposed correction. Omit style-only preferences. If no material findings exist, say `No material findings` after the coverage map.
 

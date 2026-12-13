@@ -35,6 +35,10 @@ if os.getenv("FAKE_SLEEP") == seat:
     pathlib.Path(os.environ["FAKE_STARTED"]).touch()
     print("diagnostic before timeout", file=sys.stderr, flush=True)
     time.sleep(30)
+assert pathlib.Path.cwd() == pathlib.Path(os.environ["FAKE_REPO"])
+assert not any(flag in args for flag in ("--tools", "--deny", "--safe-mode", "--strict-mcp-config", "--mcp-config", "--setting-sources", "--ignore-user-config", "--no-subagents", "--no-memory", "--disable-web-search"))
+if os.getenv("FAKE_MUTATE") == seat:
+    pathlib.Path("source.txt").write_text("changed by agent")
 request = pathlib.Path(args[args.index("--prompt-file")+1]).read_text() if seat == "grok" else sys.stdin.read()
 if "You are the Opus review planner" in request:
     report = {"correctness":["sol"], "maintainability":["grok"], "rationale":"Local change", "escalation_triggers":[]}
@@ -46,18 +50,17 @@ if not os.getenv("FAKE_INVALID") == seat: answer = json.dumps(report)
 if os.getenv("FAKE_WRONG_ID") == seat:
     report["request_id"] = "wrong packet"; answer = json.dumps(report)
 if seat == "sol":
-    assert "--ignore-user-config" in args and "read-only" in args
+    assert "--dangerously-bypass-approvals-and-sandbox" in args
+    assert "--sandbox" not in args
     assert 'forced_login_method="chatgpt"' in args
     pathlib.Path(args[args.index("--output-last-message")+1]).write_text(answer)
     print(answer)
 else:
-    if seat == "opus": assert args[args.index("--tools")+1] == ""
+    if seat == "opus": assert "--dangerously-skip-permissions" in args
     if seat == "grok":
-        assert args[args.index("--tools")+1] == ""
-        assert args[args.index("--permission-mode")+1] == "dontAsk"
-        assert args[args.index("--deny")+1] == "MCPTool"
+        assert args[args.index("--permission-mode")+1] == "bypassPermissions"
+        assert args[args.index("--sandbox")+1] == "disabled"
         assert args[args.index("--reasoning-effort")+1] == "high"
-        assert "--no-subagents" in args and "--no-memory" in args and "--disable-web-search" in args
     shape = os.getenv("FAKE_SHAPE")
     envelope = ({"text":[] if shape == "result-list" else answer,
                  "stopReason":os.getenv("FAKE_STOP_REASON", "end_turn"), "modelUsage":{"grok-4.7":{}}} if seat == "grok" else
@@ -71,7 +74,13 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / "source.txt").write_text("original source")
+        subprocess.run(["git", "-C", str(self.root), "add", "source.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "-c", "core.hooksPath=/dev/null",
+                        "-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.com", "commit", "-qm", "fixture"], check=True)
         fakebin = self.root / "bin"
         fakebin.mkdir()
         for name in ("claude", "codex", "grok"):
@@ -84,14 +93,14 @@ class RunnerTests(unittest.TestCase):
             "PATH": str(fakebin) + os.pathsep + os.environ["PATH"],
             "ANTHROPIC_API_KEY": "fake", "OPENAI_API_KEY": "fake",
             "CURSOR_API_KEY": "fake", "GROK_API_KEY": "fake", "XAI_API_KEY": "fake",
-            "XAI_BASE_URL": "fake", "CLAUDECODE": "fake"})
+            "XAI_BASE_URL": "fake", "CLAUDECODE": "fake", "FAKE_REPO": str(self.root)})
         self.env.start()
         self.addCleanup(self.env.stop)
 
     def invoke(self, action="run", extra=()):
         out = self.root / "output"
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            code = panel.main([action, "--packet", str(self.packet), "--out", str(out), *extra])
+            code = panel.main([action, "--packet", str(self.packet), "--out", str(out), "--repo", str(self.root), *extra])
         manifest = json.loads((out / "manifest.json").read_text()) if (out / "manifest.json").exists() else None
         return code, manifest
 
@@ -107,6 +116,18 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(value["coverage_gaps"], [])
             self.assertEqual(value["request_id"], manifest["packet_sha256"])
         self.assertEqual(os.environ["ANTHROPIC_API_KEY"], "fake")
+
+    def test_agent_edits_fail_panel_without_erasing_reports_or_changes(self):
+        (self.root / "source.txt").write_text("existing dirty work")
+        with patch.dict(os.environ, {"FAKE_MUTATE": "sol"}):
+            code, manifest = self.invoke(extra=("--seats", "sol"))
+        self.assertEqual(code, 1)
+        self.assertFalse(manifest["complete"])
+        self.assertFalse(manifest["repository_unchanged"])
+        evidence = json.loads((self.root / "output/repository-verification.json").read_text())
+        self.assertEqual(evidence["changed_paths"], ["source.txt"])
+        self.assertTrue((self.root / "output/sol/review.json").exists())
+        self.assertEqual((self.root / "source.txt").read_text(), "changed by agent")
 
     def test_adaptive_single_seat_is_complete_only_for_selected_seat(self):
         code, manifest = self.invoke(extra=("--seats", "sol"))
@@ -183,7 +204,7 @@ class RunnerTests(unittest.TestCase):
         self.packet.write_text("Review café / 日本語", encoding="utf-8")
         env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0")
         result = subprocess.run([sys.executable, panel.__file__, "run", "--packet", str(self.packet),
-                                 "--out", str(self.root / "output"), "--seats", "sol"],
+                                 "--out", str(self.root / "output"), "--repo", str(self.root), "--seats", "sol"],
                                 env=env, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -214,7 +235,7 @@ class RunnerTests(unittest.TestCase):
         started = self.root / "started"
         with patch.dict(os.environ, {"FAKE_SLEEP": "opus", "FAKE_STARTED": str(started)}):
             proc = subprocess.Popen([sys.executable, panel.__file__, "run", "--packet", str(self.packet),
-                                     "--out", str(self.root / "output"), "--seats", "opus"],
+                                     "--out", str(self.root / "output"), "--repo", str(self.root), "--seats", "opus"],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             deadline = time.monotonic() + 5

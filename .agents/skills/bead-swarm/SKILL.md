@@ -7,6 +7,8 @@ allowed-tools: Bash, Read, Edit, Write, Glob, Grep
 
 # /bead-swarm -- Beans-first multi-agent work loop
 
+Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 Run a Ralph-like autonomous development loop over Beans. The parent Codex agent supervises; each iteration is delegated to one orchestrator subagent, which may spawn worker and reviewer subagents for one safe batch of ready beans. The orchestrator must finish one iteration and return control to the parent so the parent can inspect git and Beans state before continuing.
 
 ## Codex Subagent Requirement
@@ -400,7 +402,7 @@ Preferred path:
 
 Fallback path when the `review` skill cannot run after a valid orchestrator exists:
 
-- Spawn two read-only reviewer subagents in parallel with the full diff, changed file list, relevant changed file contents, and instructions to return findings ordered by severity with file and line references plus `APPROVE`, `REQUEST_CHANGES`, or `NEEDS_DISCUSSION`.
+- Spawn two reviewer subagents in normal agent mode with real checkout access in parallel with the checkout root, pinned diff command, changed-file pointers, and instructions to return findings ordered by severity with file and line references plus `APPROVE`, `REQUEST_CHANGES`, or `NEEDS_DISCUSSION`.
 - If nested reviewer subagents are unavailable inside the orchestrator, perform two clearly separated manual review passes and record the degraded assurance in the summary and immutable history.
 - Store fallback artifacts under stable paths that match the repo's convention,
   such as `./reviews/bead-swarm-iteration-${N}-${SLUG}/{reviewer-slug}/04-action-items.md`

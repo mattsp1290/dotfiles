@@ -7,6 +7,8 @@ allowed-tools: Bash, Read, Write, Edit, Glob, Grep, WebSearch, WebFetch
 
 # Fix Review Skill
 
+Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 Read a selected code review from `./reviews/` and implement the fixes. By
 default, use the legacy alphabetical discovery rule; callers can instead
 supply an exact directory. Supports the current `review-v1` schema with
