@@ -53,11 +53,15 @@ same family with the runner's model flags. Never silently use Auto or another
 family. Record requested models and returned model metadata where available;
 a requested slug alone does not prove the actual serving model.
 
+Google/Gemini routing overrides, including ADC and enterprise switches, are
+removed only for agy children; Opus and Sol retain Google credentials for tools
+and MCP servers.
+
 For local agy setup use `agy login`. The runner checks `agy usage` and validates
 the requested Gemini 4 Neon slug against `agy models`. Override with
 `--agy-model <slug>`; never run Opus/Sonnet through agy as an Opus substitute.
 Only `status: SUCCESS` with a nonempty `response` and no `error` completes the
-seat. agy does not report model identity; metadata records it as unavailable.
+seat. When agy omits model identity, metadata records it as unavailable; any reported identity must match the requested Neon model.
 
 ## Exhausted usage limits
 
@@ -180,7 +184,8 @@ handles SIGINT/SIGTERM by killing child process groups and saving failed-seat
 results; SIGKILL cannot be handled. Per-seat timeouts also kill descendants.
 Termination covers the CLI's process group; a descendant that deliberately
 detaches may survive, but cannot hold the runner's output drain open indefinitely.
-Allow the host process more time than `--timeout` plus the 30-second auth check.
+Allow the host process more time than `--timeout` plus preflight (up to about
+90 seconds for agy: usage, help, and models), output drain, and repository verification.
 agy ignores stdin, so an attached `-p=<instruction>` prompt directs it to read
 `request.txt`; the packet stays out of argv. It uses `--dangerously-skip-permissions`. Claude uses
 `--dangerously-skip-permissions`; Codex uses

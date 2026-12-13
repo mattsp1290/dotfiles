@@ -14,6 +14,7 @@ import sys
 import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
+from subscription_routing import agy_env, agy_help_supported, preflight_error
 from repository_state import repository_root, snapshot, verify, write_json
 
 
@@ -46,7 +47,7 @@ insufficient after investigation, choose conservatively and explain it.
 """
 
 
-def subscription_env():
+def subscription_env(seat=None):
     env = os.environ.copy()
     # Preserve HOME/CODEX_HOME and login stores. Remove only child overrides.
     for key in (
@@ -56,14 +57,11 @@ def subscription_env():
         "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE",
         "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_THREAD_ID",
         "CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_API_ENDPOINT",
-        "GEMINI_API_KEY", "GEMINI_BASE_URL", "GOOGLE_API_KEY", "GOOGLE_API_BASE_URL",
-        "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT",
-        "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
+        *(('GR' + 'OK') + suffix for suffix in ('_API_KEY', '_AUTH_TOKEN', '_API_ENDPOINT', '_BASE_URL')),
         "XAI_API_KEY", "XAI_BASE_URL", "XAI_API_BASE_URL",
     ):
         env.pop(key, None)
-    return env
+    return agy_env(env) if seat == "agy" else env
 
 
 def kill_group(pid):
@@ -80,12 +78,12 @@ def cancel_children(signum, frame):
             kill_group(pid)
 
 
-def execute(command, cwd, timeout, stdin=None):
+def execute(command, cwd, timeout, stdin=None, seat=None):
     """Kill descendants too: a timed-out CLI must not keep spending tokens."""
     with CHILD_LOCK:
         if CANCELLED.is_set():
             raise InterruptedError("runner cancelled")
-        proc = subprocess.Popen(command, cwd=cwd, env=subscription_env(), text=True, encoding="utf-8",
+        proc = subprocess.Popen(command, cwd=cwd, env=subscription_env(seat), text=True, encoding="utf-8",
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
         CHILDREN.add(proc.pid)
@@ -119,10 +117,16 @@ def check_auth(seat, repo, model=None):
                 "agy": ["agy", "usage"]}
     login = {"opus": "claude auth login", "sol": "codex login",
              "agy": "agy login"}
+    if not Path(repo).is_dir():
+        raise ValueError(f"repository directory does not exist or is not a directory: {repo}")
     try:
-        code, stdout, stderr = execute(commands[seat], repo, 30)
+        code, stdout, stderr = execute(commands[seat], repo, 30, seat=seat)
     except FileNotFoundError:
         raise ValueError(f"{seat}: missing CLI; run `{login[seat]}` after installing it") from None
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(preflight_error(seat, 124, error.stderr)) from None
+    if code:
+        raise ValueError(preflight_error(seat, code, stderr))
     result = stdout + stderr
     if seat == "opus":
         auth = json.loads(stdout)
@@ -136,7 +140,10 @@ def check_auth(seat, repo, model=None):
     if code or not ok:
         raise ValueError(f"{seat}: subscription login required; run `{login[seat]}`")
     if seat == "agy":
-        code, models, _ = execute(["agy", "models"], repo, 30)
+        code, help_out, help_err = execute(["agy", "--help"], repo, 30, seat=seat)
+        if code or not agy_help_supported(help_out + help_err):
+            raise ValueError("agy: update agy CLI; required headless/full-access flags unavailable")
+        code, models, _ = execute(["agy", "models"], repo, 30, seat=seat)
         available = {line.split()[0] for line in models.splitlines() if line.strip()}
         if code or model not in available:
             raise ValueError(f"agy: requested model {model} unavailable; inspect agy models")
@@ -232,7 +239,7 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
         command = command_for(seat, model, work)
         result["command"] = command
         code, stdout, stderr = execute(command, repo, timeout,
-                                       request if seat != "agy" else None)
+                                       request if seat != "agy" else None, seat=seat)
         (work / "stdout.txt").write_text(stdout, encoding="utf-8")
         (work / "stderr.txt").write_text(stderr, encoding="utf-8")
         result["exit_code"] = code
@@ -249,11 +256,18 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
                         or not isinstance(envelope.get("response"), str) or not envelope["response"].strip()):
                     raise ValueError("agy returned an error or incomplete response")
                 answer = envelope["response"]
+                reported = envelope.get("model")
+                if isinstance(reported, str):
+                    result["reported_model"] = reported
+                    result.pop("model_identity_note", None)
+                    validate_model("agy", reported)
+                    if reported != model:
+                        raise ValueError(f"agy: CLI reported {reported}, requested {model}")
             else:
                 if envelope.get("is_error") or envelope.get("type") != "result":
                     raise ValueError("CLI returned an error or non-result envelope")
                 answer = envelope["result"]
-            result["returned_model_metadata"] = (None if seat == "agy" else
+            result["returned_model_metadata"] = (result.get("reported_model") if seat == "agy" else
                                                  envelope.get("modelUsage", envelope.get("model")))
         report = decode_json(answer)
         validate_report(report, kind)

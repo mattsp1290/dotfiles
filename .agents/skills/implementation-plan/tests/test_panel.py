@@ -20,7 +20,12 @@ FAKE = r'''#!PYTHON
 import json, os, pathlib, sys, time
 seat = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
-assert not any(k in os.environ for k in ('ANTHROPIC_API_KEY','OPENAI_API_KEY','CURSOR_API_KEY','GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_GENAI_USE_VERTEXAI','GOOGLE_APPLICATION_CREDENTIALS','XAI_API_KEY','XAI_BASE_URL'))
+assert not any(k in os.environ for k in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CURSOR_API_KEY', 'XAI_API_KEY', 'XAI_BASE_URL'))
+for key in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'AGY_ADC_AUTH', 'GOOGLE_GENAI_USE_ENTERPRISE'):
+ if seat == 'agy':
+  assert key not in os.environ, key
+ else:
+  assert os.environ[key] == os.environ['TEST_EXPECT_' + key], key
 if args[-2:] == ['auth','status']:
  print(json.dumps({'loggedIn':True,'authMethod':'claude.ai'}))
 elif args[-2:] == ['login','status']:
@@ -88,11 +93,15 @@ class PanelTests(unittest.TestCase):
             path.chmod(0o700)
         self.prompt = self.root / 'packet.md'
         self.prompt.write_bytes(b'literal `touch NO` $(touch NO) $HOME; preserve this text\r\n')
-        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
+        routing = dict(GEMINI_API_KEY='sentinel', GOOGLE_API_KEY='sentinel', GOOGLE_GENAI_USE_VERTEXAI='1',
+                       GOOGLE_APPLICATION_CREDENTIALS='sentinel', GOOGLE_CLOUD_PROJECT='cloud-project',
+                       AGY_ADC_AUTH='1', GOOGLE_GENAI_USE_ENTERPRISE='1')
+        self.env = dict(os.environ, **routing, **{'TEST_EXPECT_' + k: v for k, v in routing.items()})
+        self.env.update(dict(PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                         ANTHROPIC_API_KEY='sentinel', OPENAI_API_KEY='sentinel',
                         CURSOR_API_KEY='sentinel', GEMINI_API_KEY='sentinel', GOOGLE_API_KEY='sentinel',
                         GOOGLE_GENAI_USE_VERTEXAI='1', GOOGLE_APPLICATION_CREDENTIALS='sentinel',
-                        XAI_API_KEY='sentinel', XAI_BASE_URL='sentinel', TEST_REPO=str(self.root))
+                        XAI_API_KEY='sentinel', XAI_BASE_URL='sentinel', TEST_REPO=str(self.root)))
 
     def run_cli(self, *args, **env):
         return subprocess.run([sys.executable, str(SCRIPT), *args],
@@ -218,9 +227,17 @@ class PanelTests(unittest.TestCase):
                           'model':'claude-opus-5'})
         result, reported, usage = panel.parse_response('agy', raw, self.root / 'none')
         self.assertEqual(result, 'constructive review')
-        self.assertIsNone(reported)
+        self.assertEqual(reported, 'claude-opus-5')
         self.assertEqual(usage, [])
-        panel.verify_reported_model('agy', 'gemini-4-neon-high', reported, usage)
+        with self.assertRaisesRegex(ValueError, 'different model family'):
+            panel.verify_reported_model('agy', 'gemini-4-neon-high', reported, usage)
+        for identity in (None, 'gemini-4-neon-high'):
+            envelope = {'response':'review', 'status':'SUCCESS'}
+            if identity:
+                envelope['model'] = identity
+            _, reported, usage = panel.parse_response('agy', json.dumps(envelope), self.root / 'none')
+            self.assertEqual(reported, identity)
+            panel.verify_reported_model('agy', 'gemini-4-neon-high', reported, usage)
 
     def test_agy_incomplete_and_error_responses_are_rejected(self):
         for status in ('ERROR', 'CANCELLED', None):
@@ -231,6 +248,28 @@ class PanelTests(unittest.TestCase):
                 panel.parse_response('agy', json.dumps({'response':response, 'status':'SUCCESS'}), self.root / 'none')
         with self.assertRaises(ValueError):
             panel.parse_response('agy', json.dumps({'response':'text', 'status':'SUCCESS', 'error':'failed'}), self.root / 'none')
+
+    def test_agy_help_flags_on_stderr(self):
+        required = '--prompt --model --output-format --dangerously-skip-permissions'
+        for flag in required.split():
+            with self.subTest(flag=flag), patch.object(panel, 'binary', return_value='agy'), patch.object(panel, 'execute', side_effect=[(0, '', ''), (0, '', required.replace(flag, ''))]):
+                with self.assertRaisesRegex(ValueError, 'required headless/full-access flags'):
+                    panel.preflight('agy', 'gemini-4-neon-high', self.root, {})
+        with patch.object(panel, 'binary', return_value='agy'), patch.object(panel, 'execute', side_effect=[(0, '', ''), (0, '', required.replace('--prompt', '-p')), (0, 'gemini-4-neon-high', '')]):
+            panel.preflight('agy', 'gemini-4-neon-high', self.root, {})
+
+    def test_agy_usage_diagnostics(self):
+        for code in (7, 124):
+            with self.subTest(code=code), patch.object(panel, 'binary', return_value='agy'), patch.object(panel, 'execute', return_value=(code, '', '\x1b[31mservice unavailable\nBearer private-token')):
+                with self.assertRaisesRegex(ValueError, f'exited {code}') as caught:
+                    panel.preflight('agy', 'gemini-4-neon-high', self.root, {})
+                message = str(caught.exception)
+                self.assertIn('service unavailable', message)
+                self.assertIn('agy login', message)
+                self.assertNotIn('private-token', message)
+                self.assertNotIn('\x1b', message)
+                if code == 124:
+                    self.assertIn('timeout', message)
 
     def test_agy_requires_subscription_and_available_model(self):
         run = self.run_cli('doctor', '--seat', 'agy', TEST_API_AUTH='1')

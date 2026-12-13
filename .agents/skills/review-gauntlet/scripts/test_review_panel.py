@@ -21,13 +21,20 @@ FAKE_CLI = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
 seat = {"claude":"opus", "codex":"sol", "agy":"agy"}[pathlib.Path(sys.argv[0]).name]
-assert not any(k in os.environ for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CURSOR_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI", "XAI_API_KEY", "XAI_BASE_URL", "CLAUDECODE"))
+assert not any(k in os.environ for k in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CURSOR_API_KEY', 'XAI_API_KEY', 'XAI_BASE_URL'))
+for key in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'AGY_ADC_AUTH', 'GOOGLE_GENAI_USE_ENTERPRISE'):
+ if seat == 'agy':
+  assert key not in os.environ, key
+ else:
+  assert os.environ[key] == os.environ['TEST_EXPECT_' + key], key
 if "status" in args or args == ["usage"]:
     if os.getenv("FAKE_AUTH_FAIL") == seat or (seat == "agy" and os.getenv("FAKE_API_AUTH")):
         print(json.dumps({"isAuthenticated":False})); sys.exit(1)
     print(json.dumps({"loggedIn":True, "authMethod":"claude.ai"}) if seat == "opus" else
           "Logged in using ChatGPT" if seat == "sol" else "Subscription usage table")
     sys.exit(0)
+if args == ["--help"]:
+    print(os.getenv("FAKE_HELP", "--prompt --model --output-format --dangerously-skip-permissions"), file=sys.stderr); sys.exit(0)
 if args == ["models"]:
     print("gemini-4-neon-high\\n gemini-4-neon-low"); sys.exit(0)
 if os.getenv("FAKE_FAIL") == seat:
@@ -72,6 +79,7 @@ else:
     envelope = ({"response":[] if shape == "result-list" else "" if shape == "empty" else answer,
                  "status":os.getenv("FAKE_STOP_REASON", "SUCCESS")} if seat == "agy" else
                 {"type":"result", "is_error":os.getenv("FAKE_ERROR") == seat, "result":[] if shape == "result-list" else answer})
+    if seat == "agy" and os.getenv("FAKE_MODEL"): envelope["model"] = os.environ["FAKE_MODEL"]
     if seat == "agy" and os.getenv("FAKE_ERROR") == seat: envelope["error"] = "failed"
     print(json.dumps([] if shape == "list" else envelope))
 '''
@@ -96,7 +104,10 @@ class RunnerTests(unittest.TestCase):
             path.chmod(0o755)
         self.packet = self.root / "packet.md"
         self.packet.write_text("Review a local function. $(this is literal evidence)")
-        self.env = patch.dict(os.environ, {
+        routing = dict(GEMINI_API_KEY='fake', GOOGLE_API_KEY='fake', GOOGLE_GENAI_USE_VERTEXAI='1',
+                       GOOGLE_APPLICATION_CREDENTIALS='fake', GOOGLE_CLOUD_PROJECT='cloud-project',
+                       AGY_ADC_AUTH='1', GOOGLE_GENAI_USE_ENTERPRISE='1')
+        self.env = patch.dict(os.environ, {**routing, **{'TEST_EXPECT_' + k: v for k, v in routing.items()},
             "PATH": str(fakebin) + os.pathsep + os.environ["PATH"],
             "ANTHROPIC_API_KEY": "fake", "OPENAI_API_KEY": "fake",
             "CURSOR_API_KEY": "fake", "GEMINI_API_KEY": "fake", "GOOGLE_API_KEY": "fake", "GOOGLE_APPLICATION_CREDENTIALS": "fake", "GOOGLE_GENAI_USE_VERTEXAI": "1", "XAI_API_KEY": "fake",
@@ -296,6 +307,43 @@ class RunnerTests(unittest.TestCase):
         with patch.object(panel, "execute", side_effect=FileNotFoundError):
             with self.assertRaisesRegex(ValueError, "agy login"):
                 panel.check_auth("agy", self.root, "gemini-4-neon-high")
+
+    def test_doctor_nonexistent_repo_reports_path(self):
+        missing = self.root / "nonexistent"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = panel.main(["doctor", "--repo", str(missing), "--seats", "agy"])
+        self.assertEqual(code, 1)
+        self.assertIn(str(missing), output.getvalue())
+        self.assertNotIn("missing CLI", output.getvalue())
+
+    def test_agy_requires_help_flags_on_stderr(self):
+        for flag in ('--prompt', '--model', '--output-format', '--dangerously-skip-permissions'):
+            help_text = '--prompt --model --output-format --dangerously-skip-permissions'.replace(flag, '')
+            with self.subTest(flag=flag), patch.dict(os.environ, {"FAKE_HELP": help_text}):
+                with self.assertRaisesRegex(ValueError, "required headless/full-access flags"):
+                    panel.check_auth("agy", self.root, "gemini-4-neon-high")
+        with patch.dict(os.environ, {"FAKE_HELP": "-p --model --output-format --dangerously-skip-permissions"}):
+            self.assertEqual(panel.check_auth("agy", self.root, "gemini-4-neon-high")["status"], "ready")
+
+    def test_agy_reported_wrong_family_rejected(self):
+        with patch.dict(os.environ, {"FAKE_MODEL": "claude-opus-5"}):
+            code, manifest = self.invoke(extra=("--seats", "agy"))
+        self.assertEqual(code, 1)
+        self.assertIn("required family", manifest["seats"][0]["error"])
+
+    def test_agy_usage_diagnostics(self):
+        for code in (7, 124):
+            with self.subTest(code=code), patch.object(panel, "execute", return_value=(code, '', '\x1b[31mservice unavailable\nBearer private-token')):
+                with self.assertRaisesRegex(ValueError, f"exited {code}") as caught:
+                    panel.check_auth("agy", self.root, "gemini-4-neon-high")
+                message = str(caught.exception)
+                self.assertIn("service unavailable", message)
+                self.assertIn("agy login", message)
+                self.assertNotIn("private-token", message)
+                self.assertNotIn('\x1b', message)
+                if code == 124:
+                    self.assertIn("timeout", message)
 
     def test_agy_empty_response_is_failure(self):
         with patch.dict(os.environ, {"FAKE_SHAPE": "empty"}):

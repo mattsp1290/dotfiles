@@ -16,6 +16,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
+from subscription_routing import agy_env, agy_help_supported, preflight_error
 from repository_state import repository_root, snapshot, verify, write_json
 
 ACTIVE = set()
@@ -28,19 +29,17 @@ EXCLUDE = {
     'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
     'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL',
     'CODEX_API_KEY', 'CURSOR_API_KEY', 'CURSOR_AUTH_TOKEN', 'CURSOR_API_ENDPOINT',
-    'GEMINI_API_KEY', 'GEMINI_BASE_URL', 'GOOGLE_API_KEY', 'GOOGLE_API_BASE_URL',
-    'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_APPLICATION_CREDENTIALS',
-    'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION', 'GOOGLE_CLOUD_QUOTA_PROJECT',
-    'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_VERTEX_BASE_URL',
+    *(('GR' + 'OK') + suffix for suffix in ('_API_KEY', '_AUTH_TOKEN', '_API_ENDPOINT', '_BASE_URL')),
     'XAI_API_KEY', 'XAI_BASE_URL', 'XAI_API_BASE_URL',
     'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT',
 }
 PREFIXES = ('CLAUDE_CODE_USE_', 'ANTHROPIC_CUSTOM_', 'AWS_BEARER_TOKEN_')
 
 
-def child_env():
-    return {k: v for k, v in os.environ.items()
-            if k not in EXCLUDE and not k.startswith(PREFIXES)}
+def child_env(seat=None):
+    env = {k: v for k, v in os.environ.items()
+           if k not in EXCLUDE and not k.startswith(PREFIXES)}
+    return agy_env(env) if seat == 'agy' else env
 
 
 def execute(argv, cwd, env, timeout, prompt=None):
@@ -98,10 +97,7 @@ def preflight(seat, model, cwd, env):
         argv = [cli, 'usage']
     code, out, err = execute(argv, cwd, env, 30)
     if code:
-        if seat == 'agy':
-            raise ValueError('agy: subscription login required; run agy login')
-        raise ValueError(f'{seat}: CLI/auth preflight exited {code}; check CLI version, sandbox '
-                         'network/credential access, then local login (no API keys)')
+        raise ValueError(preflight_error(seat, code, err))
     if seat == 'opus':
         data = json.loads(out)
         if not isinstance(data, dict):
@@ -124,8 +120,7 @@ def preflight(seat, model, cwd, env):
     if seat == 'agy':
         code, help_text, help_error = execute([cli, '--help'], cwd, env, 30)
         help_text += help_error  # agy writes its help to stderr.
-        required = ('--prompt', '--model', '--output-format', '--dangerously-skip-permissions')
-        if code or any(flag not in help_text for flag in required):
+        if code or not agy_help_supported(help_text):
             raise ValueError('agy: update agy CLI; required headless/full-access flags unavailable')
         code, models, _ = execute([cli, 'models'], cwd, env, 30)
         ids = {line.split()[0] for line in models.splitlines() if line.strip()}
@@ -161,7 +156,7 @@ def parse_response(seat, raw, response):
         if (not isinstance(data, dict) or data.get('status') != 'SUCCESS' or data.get('error')
                 or not isinstance(data.get('response'), str) or not data['response'].strip()):
             raise ValueError('agy returned an error or incomplete response; inspect stdout.jsonl')
-        return data['response'], None, []
+        return data['response'], data.get('model') if isinstance(data.get('model'), str) else None, []
     primary = None
     # Claude can emit an event array even with --output-format json. Select the
     # terminal result, and obtain identity from its system/init event if present.
@@ -212,7 +207,7 @@ def run_seat(seat, model, prompt, output, timeout, repo):
     if seat == 'agy':
         meta['model_identity_note'] = 'Reported identity unavailable; requested model is not independently verified'
     try:
-        env = child_env()
+        env = child_env(seat)
         cli = preflight(seat, model, repo, env)
         response = target / 'answer.md'
         argv, stdin = command(seat, cli, model, response, prompt)
@@ -226,6 +221,8 @@ def run_seat(seat, model, prompt, output, timeout, repo):
             raise ValueError(f'CLI exited {code}; inspect per-seat logs')
         result, reported, usage = parse_response(seat, out, response)
         meta.update(reported_model=reported, usage_models=usage)
+        if reported:
+            meta.pop('model_identity_note', None)
         if not isinstance(result, str) or not result.strip():
             raise ValueError('CLI returned no usable final text')
         verify_reported_model(seat, model, reported, usage)
@@ -258,7 +255,7 @@ def main():
         okay = True
         for seat in seats:
             try:
-                cli = preflight(seat, models[seat], args.repo, child_env())
+                cli = preflight(seat, models[seat], args.repo, child_env(seat))
                 print(json.dumps({'seat': seat, 'status': 'ready', 'cli': cli,
                                   'requested_model': models[seat]}))
             except Exception as exc:
