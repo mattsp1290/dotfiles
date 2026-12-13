@@ -20,7 +20,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
 from agy_seat import (agy_env, agy_preflight, agy_argv, parse_agy_response,
                       verify_agy_model, NEON_MODEL, MODEL_IDENTITY_NOTE,
-                      LOGIN_COMMANDS, missing_cli_error, preflight_error)
+                      LOGIN_COMMANDS, missing_cli_error, preflight_error, validate_repository_directory)
 from repository_state import repository_root, snapshot, verify, write_json
 
 ACTIVE = set()
@@ -89,10 +89,11 @@ def valid_model(seat, model):
 
 
 def preflight(seat, model, cwd, env):
+    validate_repository_directory(cwd)
     valid_model(seat, model)
     cli = binary(seat)
     if seat == 'agy':
-        agy_preflight(lambda argv: execute(argv, cwd, env, 30), model, cli)
+        agy_preflight(lambda argv: execute(argv, cwd, env, 30), model, cwd, cli)
         return cli
     if seat == 'opus':
         argv = [cli, 'auth', 'status']
@@ -206,7 +207,7 @@ def run_seat(seat, model, prompt, output, timeout, repo):
         code, out, err = execute(argv, repo, env, timeout, stdin)
         meta['exit_code'] = code
         (target / 'stdout.jsonl').write_text(out)
-        (target / 'stderr.txt').write_text('CLI exited ' + str(code))
+        (target / 'stderr.txt').write_text(err, encoding='utf-8')
         if code:
             raise ValueError(f'CLI exited {code}; inspect per-seat logs')
         result, reported, usage = parse_response(seat, out, response)
@@ -220,6 +221,11 @@ def run_seat(seat, model, prompt, output, timeout, repo):
         meta.update(status='complete', reported_model=reported)
     except Exception as exc:
         meta['error'] = str(exc)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            for name, captured in (('stdout.jsonl', exc.stdout), ('stderr.txt', exc.stderr)):
+                if isinstance(captured, bytes):
+                    captured = captured.decode('utf-8', errors='replace')
+                (target / name).write_text(captured or '', encoding='utf-8')
     meta['duration_seconds'] = round(time.monotonic() - started, 2)
     (target / 'metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
     return meta

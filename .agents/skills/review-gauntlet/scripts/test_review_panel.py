@@ -214,7 +214,7 @@ class RunnerTests(unittest.TestCase):
             code, manifest = self.invoke(extra=("--seats", "opus", "--timeout", "1"))
         self.assertEqual(code, 1)
         self.assertFalse(manifest["complete"])
-        self.assertNotIn("diagnostic before timeout", (self.root / "output/opus/stderr.txt").read_text())
+        self.assertIn("diagnostic before timeout", (self.root / "output/opus/stderr.txt").read_text())
 
     def test_utf8_packet_under_ascii_locale(self):
         self.packet.write_text("Review café / 日本語", encoding="utf-8")
@@ -301,6 +301,22 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             panel.check_auth("agy", self.root, "gemini-4-neon-missing")
 
+    def test_seat_logs_preserve_stderr_without_metadata_leak(self):
+        evidence = 'quota exhausted; resets tomorrow café'
+        for seat in panel.SEATS:
+            for case, failure in enumerate(((7, '', evidence),
+                                           subprocess.TimeoutExpired('cli', 1, output='partial', stderr=evidence),
+                                           subprocess.TimeoutExpired('cli', 1, output=b'partial', stderr=evidence.encode()))):
+                with self.subTest(seat=seat, case=case):
+                    out = self.root / f'logs-{seat}-{case}'
+                    out.mkdir(mode=0o700)
+                    with patch.object(panel, 'check_auth', return_value={}), patch.object(panel, 'execute', side_effect=[failure]):
+                        result = panel.review(seat, panel.DEFAULT_MODELS[seat], 'packet', out, 1, 'run', 'packet', self.root)
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertEqual((out / seat / 'stderr.txt').read_text(), evidence)
+                    self.assertNotIn(evidence, json.dumps(result, ensure_ascii=False))
+                    self.assertEqual((out / seat).stat().st_mode & 0o777, 0o700)
+
     def test_missing_binary_names_login_for_each_seat(self):
         for seat, login in panel.LOGIN_COMMANDS.items():
             with self.subTest(seat=seat), patch.object(panel, "execute", side_effect=FileNotFoundError):
@@ -308,13 +324,14 @@ class RunnerTests(unittest.TestCase):
                     panel.check_auth(seat, self.root, panel.DEFAULT_MODELS[seat])
 
     def test_doctor_nonexistent_repo_reports_path(self):
-        missing = self.root / "nonexistent"
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            code = panel.main(["doctor", "--repo", str(missing), "--seats", "agy"])
-        self.assertEqual(code, 1)
-        self.assertIn(str(missing), output.getvalue())
-        self.assertNotIn("missing CLI", output.getvalue())
+        for seat in panel.SEATS:
+            missing = self.root / "nonexistent"
+            output = io.StringIO()
+            with self.subTest(seat=seat), contextlib.redirect_stdout(output):
+                code = panel.main(["doctor", "--repo", str(missing), "--seats", seat])
+            self.assertEqual(code, 1)
+            self.assertIn('repository directory does not exist or is not a directory: ' + str(missing), output.getvalue())
+            self.assertNotIn("missing CLI", output.getvalue())
 
     def test_agy_requires_help_flags_on_stderr(self):
         for flag in ('-p', '--model', '--output-format', '--dangerously-skip-permissions'):
@@ -404,8 +421,8 @@ class RunnerTests(unittest.TestCase):
                 for record in (review, plan):
                     self.assertEqual('model_identity_note' in record,
                                      identity is omitted or expected == 'failed')
-                self.assertNotIn('opaque-credential', (review_out / 'agy/stderr.txt').read_text())
-                self.assertNotIn('opaque-credential', (plan_out / 'agy/stderr.txt').read_text())
+                self.assertIn('opaque-credential', (review_out / 'agy/stderr.txt').read_text())
+                self.assertIn('opaque-credential', (plan_out / 'agy/stderr.txt').read_text())
 
     def test_agy_preflight_stage_failures_and_exact_flags(self):
         required = '-p --model --output-format --dangerously-skip-permissions'

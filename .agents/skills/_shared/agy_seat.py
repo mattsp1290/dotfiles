@@ -1,4 +1,5 @@
 """Shared agy seat contract and safe subscription preflight diagnostics."""
+from pathlib import Path
 import re
 import subprocess
 
@@ -36,8 +37,14 @@ def agy_model_ids(text):
     return {line.split()[0] for line in text.splitlines() if line.strip()}
 
 
-def agy_preflight(execute, model, binary='agy'):
+def validate_repository_directory(cwd):
+    if not Path(cwd).is_dir():
+        raise ValueError(f'repository directory does not exist or is not a directory: {cwd}')
+
+
+def agy_preflight(execute, model, cwd, binary='agy'):
     """The callback adapts each runner's execute signature and timeout convention."""
+    validate_repository_directory(cwd)
     for args in (['usage'], ['--help'], ['models']):
         command = 'agy ' + ' '.join(args)
         try:

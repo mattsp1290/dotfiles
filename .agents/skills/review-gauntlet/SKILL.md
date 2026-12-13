@@ -58,7 +58,7 @@ removed only for agy children; Opus and Sol retain Google credentials for tools
 and MCP servers.
 
 Both runners share the agy contract in `../_shared/agy_seat.py`. Failure diagnostics
-record the command and exit status or timeout, without copying CLI stderr.
+record the command and exit status or timeout without raw CLI stderr in doctor/preflight or manifest error strings. Captured CLI stderr is saved as `stderr.txt` in each private seat directory, including quota/reset evidence for usage-limit fallback.
 For local agy setup use `agy login`. The runner checks `agy usage`, required help flags, and validates
 the requested Gemini 4 Neon slug against `agy models`. Override with
 `--agy-model <slug>`; never run Opus/Sonnet through agy as an Opus substitute.

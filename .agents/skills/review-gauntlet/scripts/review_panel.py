@@ -18,7 +18,7 @@ import threading
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
 from agy_seat import (agy_env, agy_preflight, agy_argv, parse_agy_response,
                       verify_agy_model, NEON_MODEL, MODEL_IDENTITY_NOTE,
-                      LOGIN_COMMANDS, missing_cli_error, preflight_error)
+                      LOGIN_COMMANDS, missing_cli_error, preflight_error, validate_repository_directory)
 from repository_state import repository_root, snapshot, verify, write_json
 
 
@@ -118,11 +118,10 @@ def check_auth(seat, repo, model):
     commands = {"opus": ["claude", "auth", "status"],
                 "sol": ["codex", "login", "status"]}
     login = LOGIN_COMMANDS
-    if not Path(repo).is_dir():
-        raise ValueError(f"repository directory does not exist or is not a directory: {repo}")
     if seat == "agy":
-        agy_preflight(lambda argv: execute(argv, repo, 30, seat=seat), model)
+        agy_preflight(lambda argv: execute(argv, repo, 30, seat=seat), model, repo)
         return {"seat": seat, "auth": "subscription", "status": "ready"}
+    validate_repository_directory(repo)
     try:
         code, stdout, stderr = execute(commands[seat], repo, 30, seat=seat)
     except FileNotFoundError:
@@ -219,7 +218,7 @@ def validate_report(report, kind):
 
 def review(seat, model, request, out, timeout, kind, request_id, repo):
     work = out / seat
-    work.mkdir()
+    work.mkdir(mode=0o700)
     (work / "request.txt").write_text(request, encoding="utf-8")
     result = {"seat": seat, "requested_model": model, "status": "failed"}
     if seat == "agy":
@@ -233,7 +232,7 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
         code, stdout, stderr = execute(command, repo, timeout,
                                        request if seat != "agy" else None, seat=seat)
         (work / "stdout.txt").write_text(stdout, encoding="utf-8")
-        (work / "stderr.txt").write_text("CLI exited " + str(code), encoding="utf-8")
+        (work / "stderr.txt").write_text(stderr, encoding="utf-8")
         result["exit_code"] = code
         if code:
             raise ValueError(f"CLI exited {code}; inspect raw output")
@@ -265,8 +264,10 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         result["error"] = str(error)
         if isinstance(error, subprocess.TimeoutExpired):
-            (work / "stdout.txt").write_text(error.stdout or "", encoding="utf-8")
-            (work / "stderr.txt").write_text("CLI timed out", encoding="utf-8")
+            for name, captured in (("stdout.txt", error.stdout), ("stderr.txt", error.stderr)):
+                if isinstance(captured, bytes):
+                    captured = captured.decode("utf-8", errors="replace")
+                (work / name).write_text(captured or "", encoding="utf-8")
     return result
 
 

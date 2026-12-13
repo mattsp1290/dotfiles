@@ -42,6 +42,7 @@ else:
  if os.environ.get('TEST_FAIL_SEAT') == seat:
   print('quota exhausted', file=sys.stderr); sys.exit(7)
  if os.environ.get('TEST_SLEEP_SEAT') == seat:
+  print('quota/reset diagnostic before timeout', file=sys.stderr, flush=True)
   if os.environ.get('TEST_STARTED'):
    pathlib.Path(os.environ['TEST_STARTED']).write_text(str(os.getpid()))
   time.sleep(30)
@@ -164,6 +165,8 @@ class PanelTests(unittest.TestCase):
         meta = json.loads((out / 'agy/metadata.json').read_text())
         self.assertEqual(meta['exit_code'], 124)
         self.assertEqual(meta['status'], 'failed')
+        self.assertIn('quota/reset diagnostic before timeout', (out / 'agy/stderr.txt').read_text())
+        self.assertIn('Process group stopped', (out / 'agy/stderr.txt').read_text())
 
     def test_wrong_family_and_empty_results_are_rejected(self):
         with self.assertRaises(ValueError):
@@ -285,6 +288,31 @@ class PanelTests(unittest.TestCase):
                 panel.valid_model('agy', model)
         run = self.run_cli('doctor', '--seat', 'grok')
         self.assertNotEqual(run.returncode, 0)
+
+    def test_doctor_nonexistent_repo_reports_path(self):
+        for seat in panel.SEATS:
+            for repo in (self.root / 'nonexistent', self.prompt):
+                with self.subTest(seat=seat, repo=repo):
+                    run = self.run_cli('doctor', '--seat', seat, '--repo', str(repo), PATH='/nonexistent')
+                    self.assertEqual(run.returncode, 1)
+                    self.assertIn('repository directory does not exist or is not a directory: ' + str(repo), run.stdout)
+                    self.assertNotIn('missing CLI', run.stdout)
+
+    def test_seat_logs_preserve_stderr_without_metadata_leak(self):
+        evidence = 'quota exhausted; resets tomorrow café'
+        for seat in panel.SEATS:
+            for case, failure in enumerate(((7, '', evidence),
+                                           subprocess.TimeoutExpired('cli', 1, output='partial', stderr=evidence),
+                                           subprocess.TimeoutExpired('cli', 1, output=b'partial', stderr=evidence.encode()))):
+                with self.subTest(seat=seat, case=case):
+                    out = self.root / f'logs-{seat}-{case}'
+                    out.mkdir(mode=0o700)
+                    with patch.object(panel, 'preflight', return_value=seat), patch.object(panel, 'execute', side_effect=[failure]):
+                        result = panel.run_seat(seat, panel.DEFAULTS[seat], 'packet', out, 1, self.root)
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertEqual((out / seat / 'stderr.txt').read_text(), evidence)
+                    self.assertNotIn(evidence, json.dumps(result, ensure_ascii=False))
+                    self.assertEqual((out / seat).stat().st_mode & 0o777, 0o700)
 
     def test_missing_binary_names_login_for_each_seat(self):
         for seat, login in panel.LOGIN_COMMANDS.items():
