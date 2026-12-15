@@ -39,9 +39,10 @@ link() {
     return 0
   fi
   if [ -L "$dst" ]; then
-    case "$(readlink "$dst")" in
+    target=$(readlink -f "$dst" 2>/dev/null || readlink "$dst")
+    case "$target" in
       "$root"/*) ;;
-      *) echo "Skipping $dst because it is a symlink to $(readlink "$dst"), not to this checkout." >&2; return 0 ;;
+      *) echo "Skipping $dst because it is a symlink to $target, not to this checkout." >&2; return 0 ;;
     esac
   fi
   do_run mkdir -p "$(dirname "$dst")"
@@ -66,9 +67,13 @@ if [ "$set_codex" = 1 ]; then
   fi
   tmp=$(mktemp)
   # Only the top-level model line, before the first [table]; project tables keep theirs.
-  [ -f "$cfg" ] && [ "$cfg" != /dev/null ] && awk 'BEGIN { done = 0; intable = 0 }
-    /^[ \t]*\[/ { intable = 1 }
-    { if (!done && !intable && $0 == "model = \"gpt-6.1-sol\"") { print "model = \"gpt-6.2-sol\""; done = 1 } else print }' "$cfg" > "$tmp"
+  # Lines inside a multi-line string ("""...""" or triple single quotes) are never touched.
+  [ -f "$cfg" ] && [ "$cfg" != /dev/null ] && awk 'BEGIN { done = 0; intable = 0; inml = 0 }
+    { if (!inml && $0 ~ /^[ \t]*\[/) intable = 1
+      if (!inml && !done && !intable && $0 == "model = \"gpt-6.1-sol\"") { print "model = \"gpt-6.2-sol\""; done = 1; next }
+      print
+      t = $0; n = gsub(/"""/, "", t); m = gsub(/\047\047\047/, "", t)
+      if (n % 2 == 1 || m % 2 == 1) inml = !inml }' "$cfg" > "$tmp"
   if [ -f "$cfg" ] && [ "$cfg" != /dev/null ] && ! cmp -s "$tmp" "$cfg"; then
     if [ "$dry" = 1 ]; then
       echo "[dry-run] would set model = \"gpt-6.2-sol\" in $cfg"

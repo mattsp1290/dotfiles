@@ -19,6 +19,7 @@ SCRIPT = ROOT / "scripts" / "agent-run"
 ROUTING = ROOT / "config" / "spark-agents" / "routing.toml"
 FAR = "2099-01-01T00:00:00Z"
 
+sys.dont_write_bytecode = True  # do not leave scripts/__pycache__ in the checkout
 loader = importlib.machinery.SourceFileLoader("agent_run", str(SCRIPT))
 spec = importlib.util.spec_from_loader("agent_run", loader)
 ar = importlib.util.module_from_spec(spec)
@@ -52,6 +53,8 @@ case "$mode" in
   stream) echo '{"type":"system","subtype":"init"}'; echo '{"type":"result","subtype":"success","is_error":false,"result":"final answer"}'; exit 0 ;;
   stall) echo "started"; sleep 60 ;;
   slow) sleep 2; echo done; exit 0 ;;
+  exit2) echo "bad flag" >&2; exit 2 ;;
+  longlimit) cat "$STUB_DIR/limit.$name" >&2; yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -c 30000 >&2; exit 1 ;;
   hang) while :; do echo tick; sleep 0.2; done ;;
 esac
 """
@@ -113,8 +116,15 @@ class Sandbox:
     def popen(self, task, *extra, env=None, out=None):
         e = dict(self.env)
         e.update(env or {})
-        proc = subprocess.Popen(self.command(task, extra, out), env=e, stdout=subprocess.DEVNULL, stderr=open(self.dir / 'popen.err', 'ab'))
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        err = open(self.dir / "popen.err", "ab")
+        proc = subprocess.Popen(self.command(task, extra, out), env=e, stdout=subprocess.DEVNULL, stderr=err)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            err.close()
+        self.addCleanup(cleanup)
         return proc
 
     def stub_script(self, name, body):
@@ -854,6 +864,170 @@ class Guards(unittest.TestCase):
         self.assertIn(f"--out {info['out']}", line)
 
 
+class PassTwo(unittest.TestCase):
+    def test_a_misspelled_key_is_an_error_not_a_silent_no_op(self):
+        box = Sandbox(self)
+        box.override('[privacy]\nalow = ["none"]\n')
+        res = box.run("fix", "--dry-run")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("alow", res.stderr)
+        self.assertIn(".agents/routing.toml", res.stderr)
+        box.override('[task.fix]\ntimout = "5m"\n')
+        self.assertEqual(box.run("fix", "--dry-run").returncode, 2)
+
+    def test_broken_toml_names_the_file_instead_of_a_traceback(self):
+        box = Sandbox(self)
+        box.override("[privacy\n")
+        res = box.run("fix", "--dry-run")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn(".agents/routing.toml", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+
+    def test_bad_values_fail_validation_before_anything_starts(self):
+        for text in ('[limits]\ncodex = "("\n', '[defaults]\nheartbeat = "soon"\n', '[defaults]\ntest_timeout = 0.5\n',
+                     '[shims]\nwrap_all = "foo"\n', '[task.fix.extra]\nsol = "x"\n', '[defaults]\nreset_guess = true\n'):
+            box = Sandbox(self)
+            box.override(text)
+            res = box.run("fix", "--model", "sol")
+            self.assertEqual(res.returncode, 2, (text, res.stderr))
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertEqual(box.calls(), [], text)
+
+    def test_a_subdirectory_override_can_narrow_but_never_widen_the_roots_privacy_rule(self):
+        box = Sandbox(self)
+        sub = box.repo / "sub"
+        (sub / ".agents").mkdir(parents=True)
+        box.override('[privacy]\nallow = ["none"]\n')
+        (sub / ".agents" / "routing.toml").write_text('[privacy]\nallow = ["claude", "codex", "agy"]\n')
+        self.assertEqual(box.run("fix", repo=sub).returncode, 78)
+        self.assertEqual(box.calls(), [])
+        box.override('[privacy]\nallow = ["codex", "agy"]\n')
+        (sub / ".agents" / "routing.toml").write_text('[privacy]\nallow = ["codex", "claude"]\n')
+        plan = json.loads(box.run("fix", "--dry-run", repo=sub).stdout)
+        self.assertEqual({c["cli"] for c in plan["candidates"]}, {"codex"})
+
+    def test_the_stall_digest_sees_edits_from_a_subdirectory_and_inside_a_worktree_out_dir(self):
+        box = Sandbox(self)
+        sub = box.repo / "sub"
+        sub.mkdir()
+        (sub / "b.txt").write_text("1\n")
+        before = ar.git_digest(str(sub))
+        (sub / "b.txt").write_text("22222\n")
+        self.assertNotEqual(ar.git_digest(str(sub)), before)
+        out = box.dir / "out"
+        out.mkdir()
+        wt = out / "worktree"
+        subprocess.run(["git", "-C", str(box.repo), "worktree", "add", "-q", "--detach", str(wt)], check=True)
+        d1 = ar.git_digest(str(wt), str(out) + os.sep)
+        (wt / "new.txt").write_text("x")
+        self.assertNotEqual(ar.git_digest(str(wt), str(out) + os.sep), d1)
+        inner = box.repo / "outdir"
+        inner.mkdir()
+        d2 = ar.git_digest(str(box.repo), str(inner) + os.sep)
+        (inner / "run.log").write_text("noise")
+        self.assertEqual(ar.git_digest(str(box.repo), str(inner) + os.sep), d2)
+
+    def test_background_children_of_a_cli_that_exits_normally_are_reaped(self):
+        box = Sandbox(self)
+        box.stub_script("codex", 'sleep 30 &\necho $! > "$STUB_DIR/bg.pid"\nexit 0\n')
+        self.assertEqual(box.run("fix", "--model", "sol").returncode, 0)
+        pid = read_pid(box.stub / "bg.pid")
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertTrue(box.wait_for(lambda: not alive(pid), 5))
+
+    def test_a_second_sigterm_during_teardown_does_not_skip_the_sigkill(self):
+        box = Sandbox(self)
+        box.stub_script("codex", "sh -c 'trap \"\" TERM; echo $$ > \"$STUB_DIR/orphan.pid\"; sleep 30' &\nsleep 60\n")
+        proc = box.popen("fix", "--model", "sol", out=box.dir / "dbl")
+        self.assertTrue(box.wait_for(lambda: (box.stub / "orphan.pid").exists()))
+        pid = read_pid(box.stub / "orphan.pid")
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(0.5)
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=30), 143)
+        self.assertFalse(alive(pid))
+
+    def test_tmux_clears_a_stale_end_and_hands_over_an_absolute_routing_path(self):
+        box = Sandbox(self)
+        box.install_stub("tmux", TMUX_STUB)
+        shutil.copy(ROOT / "config" / "spark-agents" / "routing.toml", box.dir / "r.toml")
+        out = box.dir / "tmuxout"
+        out.mkdir()
+        (out / ".end").write_text("EXIT=0 CLI=x MODEL=y\nDONE\n")
+        rel = os.path.relpath(box.dir / "r.toml", os.getcwd())
+        res = box.run("fix", "--tmux", "--out", str(out), env={"AGENT_RUN_ROUTING": rel})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((out / ".end").exists())
+        self.assertIn(f"AGENT_RUN_ROUTING={(box.dir / 'r.toml').resolve()}", (box.stub / "tmux.calls").read_text())
+
+    def test_a_bad_argument_with_an_explicit_out_still_leaves_an_end_file(self):
+        box = Sandbox(self)
+        out = box.dir / "o2"
+        res = box.run("fix", "--model", "nope", "--out", str(out))
+        self.assertEqual(res.returncode, 2)
+        text = (out / ".end").read_text()
+        self.assertTrue(text.startswith("EXIT=2 "), text)
+        self.assertIn("STOP", text)
+
+    def test_a_reused_out_dir_shows_only_this_runs_artifacts(self):
+        box = Sandbox(self)
+        out = box.dir / "reuse"
+        out.mkdir()
+        (out / "last.md").write_text("stale answer\n")
+        (out / "run.1.sol.log").write_text("stale\n")
+        self.assertEqual(box.run("fix", "--model", "neon", out=out).returncode, 0)
+        self.assertFalse((out / "last.md").exists())
+        self.assertFalse((out / "run.1.sol.log").exists())
+        self.assertTrue((out / "run.1.neon.log").exists())
+
+    def test_a_cli_failing_with_one_of_our_own_exit_codes_is_reported_as_stop(self):
+        box = Sandbox(self)
+        box.mode("codex", "exit2")
+        res = box.run("fix", "--model", "sol")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("cli_exit=2", (box.single_run_dir() / ".end").read_text())
+
+    def test_flag_filters_that_empty_the_list_are_usage_errors_not_privacy_blocks(self):
+        box = Sandbox(self)
+        res = box.run("review", "--seat", "opus", "--cli", "codex")
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(box.calls(), [])
+
+    def test_a_limit_message_before_a_long_stderr_is_still_found(self):
+        box = Sandbox(self)
+        box.mode("codex", "longlimit", "ERROR: usage limit reached. try again in 2 hours")
+        res = box.run("fix", "--model", "sol")
+        self.assertEqual(res.returncode, 75, res.stderr)
+        self.assertEqual(len(box.jsonl("limits.jsonl")), 1)
+
+    def test_the_shim_script_path_is_never_overwritten_in_a_reused_out_dir(self):
+        box = Sandbox(self)
+        out = box.dir / "o3"
+        (out / "shims").mkdir(parents=True)
+        mine = out / "shims" / "agent-run-shim"
+        mine.write_text("mine\n")
+        self.assertEqual(box.run("fix", "--model", "sol", out=out).returncode, 2)
+        self.assertEqual(mine.read_text(), "mine\n")
+        self.assertEqual(box.calls(), [])
+
+    def test_a_seat_must_run_its_own_model_even_inside_its_own_cli(self):
+        box = Sandbox(self)
+        box.override('[task.review.seats]\nsol = "astra"\n')
+        res = box.run("review", "--seat", "sol", "--dry-run")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("own model", res.stderr)
+
+    def test_an_override_that_changes_order_must_say_what_to_do_about_rotate(self):
+        box = Sandbox(self)
+        box.override('[task.fix]\norder = ["astra"]\n')
+        res = box.run("fix", "--dry-run")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("rotate = []", res.stderr)
+        box.override('[task.fix]\norder = ["astra"]\nrotate = []\n')
+        self.assertEqual(box.run("fix", "--dry-run").returncode, 0)
+
+
 class Installer(unittest.TestCase):
     def setUp(self):
         self.home = pathlib.Path(tempfile.mkdtemp(prefix="agent-run-home-"))
@@ -887,6 +1061,23 @@ class Installer(unittest.TestCase):
         self.install("--set-codex-default")
         self.assertEqual(cfg.read_text(), original.replace('model = "gpt-6.1-sol"\nmodel_reasoning', 'model = "gpt-6.2-sol"\nmodel_reasoning'))
         self.assertEqual((cfg.parent / "config.toml.bak-agent-run").read_text(), original)
+
+    def test_a_multiline_value_that_looks_like_the_model_line_is_preserved(self):
+        cfg = self.home / ".codex" / "config.toml"
+        cfg.parent.mkdir()
+        original = 'instructions = """\nmodel = "gpt-6.1-sol"\n"""\nmodel = "gpt-6.1-sol"\n'
+        cfg.write_text(original)
+        self.install("--set-codex-default")
+        self.assertEqual(cfg.read_text(), 'instructions = """\nmodel = "gpt-6.1-sol"\n"""\nmodel = "gpt-6.2-sol"\n')
+
+    def test_a_symlink_that_only_starts_with_the_checkout_path_but_resolves_elsewhere_is_left_alone(self):
+        target = self.home / ".local" / "bin" / "agent-run"
+        target.parent.mkdir(parents=True)
+        sneaky = f"{ROOT}/../agent-run-nonexistent-{os.getpid()}"
+        target.symlink_to(sneaky)
+        res = self.install()
+        self.assertEqual(os.readlink(target), sneaky)
+        self.assertIn("Skipping", res.stderr)
 
     def test_a_symlink_pointing_elsewhere_and_an_indented_table_are_left_alone(self):
         mine = self.home / "mine.toml"

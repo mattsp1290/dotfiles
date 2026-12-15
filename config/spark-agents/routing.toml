@@ -8,10 +8,10 @@
 
 [defaults]
 timeout = "60m"        # whole-run wall-clock budget, failovers included
-stall = "20m"          # no output and no git change for this long: kill and fail over
+stall = "20m"          # no output, no CPU use in the process group and no git change for this long: kill and fail over
 heartbeat = "30s"      # STATUS.md refresh
 reset_guess = "1h"     # cooldown when a limit message has no parseable reset time
-test_timeout = 900     # seconds, must be positive; the test-timeout shim applies this to test commands
+test_timeout = 900     # seconds, at least 1; the test-timeout shim applies this to test commands (sets AGENT_RUN_TEST_TIMEOUT)
 claude_stream = true   # claude runs with --output-format stream-json --verbose so progress is visible; the final
                        # answer is copied to last.md
 # prompt_footer = "..."  # appended to every prompt; the built-in default asks for timeout on tests
@@ -41,13 +41,15 @@ cli = "agy"
 model = "gemini-4-neon-high"   # "neon" alone is rejected by agy; use the ID from 'agy models'
 
 # Task types. order = primary then fallbacks. rotate = the entries that take turns as primary
-# (round robin per task); the other entries stay fallbacks.
+# (round robin per task); the other entries stay fallbacks. A repo override can turn rotation off with rotate = [].
+# failover = false (optional, per task) makes the first candidate the only one. Unknown keys are an error, so a typo
+# in an override (for example [privacy] alow) cannot silently disable a rule.
 
 [task.research]
 order = ["astra", "fable", "neon"]
 timeout = "45m"
 effort = "high"
-skip_permissions = false          # claude research runs read-only with --allowedTools
+skip_permissions = false          # applies to claude only (drops --dangerously-skip-permissions; --allowedTools restricts it); codex and agy always run unsandboxed
 
 [task.research.extra]
 astra = ["-c", "web_search=live"]

@@ -9,6 +9,7 @@ claude (Fable, Opus, Sonnet), codex (Sol, Astra), agy (Neon). There are no caps:
 a limit hit only logs, sets a cooldown and fails over to the next entry.
 """
 import argparse
+import copy
 import datetime as dt
 import fcntl
 import hashlib
@@ -39,6 +40,18 @@ FAMILY = {
 }
 CLIS = tuple(FAMILY)
 SEAT_CLI = {"opus": "claude", "sol": "codex", "agy": "agy"}
+SEAT_MODEL = {"opus": re.compile(r"opus"), "sol": re.compile(r"-sol(?:-|$)"), "agy": re.compile(r"neon")}
+# Exit codes agent-run itself uses; a CLI failing with one of these is reported as EXIT_STOP (the CLI's code stays in .end).
+RESERVED_EXITS = (EXIT_USAGE, EXIT_BLOCKED, EXIT_PRIVACY, EXIT_TIMEOUT, 143)
+KNOWN_KEYS = {
+    "top level": {"alias", "task", "defaults", "limits", "shims", "privacy"},
+    "alias": {"cli", "model"},
+    "task": {"order", "rotate", "seats", "extra", "timeout", "stall", "effort", "skip_permissions",
+             "avoid_writer", "failover"},
+    "defaults": {"timeout", "stall", "heartbeat", "reset_guess", "test_timeout", "claude_stream", "prompt_footer"},
+    "shims": {"commands", "wrap_all"},
+    "privacy": {"allow"},
+}
 
 # Variables that would override the subscription login (or the model) of each CLI.
 SCRUB = {
@@ -49,8 +62,9 @@ SCRUB = {
     "agy": ("AGY_ADC_AUTH", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL"),
 }
 SCRUB_PREFIXES = {"agy": ("GEMINI_", "GOOGLE_API_", "GOOGLE_CLOUD_", "GOOGLE_GENAI_")}
-# How much of the end of stdout is searched for a limit message (stderr is searched in full).
+# How much of the end of stdout is searched for a limit message (the last STDERR_TAIL bytes of stderr are searched).
 STDOUT_TAIL = {"claude": 16384, "codex": 2048, "agy": 4096}
+STDERR_TAIL = 1 << 20
 
 DEFAULT_FOOTER = (
     "Rules for any test or build you run: wrap Godot, pytest, cargo test, go test and "
@@ -111,7 +125,11 @@ def iso(t):
 
 
 def parse_duration(value):
+    if isinstance(value, bool):
+        raise ConfigError(f"bad duration {value!r} (use 90s, 45m, 2h)")
     if isinstance(value, (int, float)):
+        if not 0 <= value < float("inf"):
+            raise ConfigError(f"bad duration {value!r} (use 90s, 45m, 2h)")
         return float(value)
     m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*", str(value))
     if not m:
@@ -165,13 +183,41 @@ def default_routing_path():
 
 
 def load_toml(path):
-    with open(path, "rb") as f:
-        return tomllib.load(f)
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: invalid TOML: {e}")
+    except OSError as e:
+        raise ConfigError(f"cannot read {path}: {e}")
+
+
+def check_layer(layer, path):
+    """Reject unknown keys and wrong shapes in one config file, naming the file. A typo must not silently disable a rule."""
+    def table(where, value, known=None):
+        if not isinstance(value, dict):
+            raise ConfigError(f"{path}: {where} must be a table")
+        bad = sorted(set(value) - known) if known else []
+        if bad:
+            raise ConfigError(f"{path}: unknown key {', '.join(map(repr, bad))} in {where}; known: {', '.join(sorted(known))}")
+        return value
+    table("top level", layer, KNOWN_KEYS["top level"])
+    for name, a in table("[alias]", layer.get("alias", {})).items():
+        table(f"[alias.{name}]", a, KNOWN_KEYS["alias"])
+    for name, t in table("[task]", layer.get("task", {})).items():
+        table(f"[task.{name}]", t, KNOWN_KEYS["task"])
+        for sub in ("seats", "extra"):
+            table(f"[task.{name}.{sub}]", t.get(sub, {}))
+    for section in ("defaults", "shims", "privacy"):
+        table(f"[{section}]", layer.get(section, {}), KNOWN_KEYS[section])
+    for cli, rx in table("[limits]", layer.get("limits", {})).items():
+        if cli not in CLIS:
+            raise ConfigError(f"{path}: [limits] has unknown CLI {cli!r}; known: {', '.join(CLIS)}")
 
 
 def merge_config(base, over):
     """Repo override wins per key: alias per alias, task per field (nested extra/seats per key)."""
-    out = json.loads(json.dumps(base))
+    out = copy.deepcopy(base)
     for name, table in over.get("alias", {}).items():
         out.setdefault("alias", {}).setdefault(name, {}).update(table)
     for name, table in over.get("task", {}).items():
@@ -211,20 +257,43 @@ def validate_config(cfg):
                 raise ConfigError(f"task {task}: seat {seat!r} must use its own family ({SEAT_CLI.get(seat, 'unknown seat')})")
         if not (t.get("order") or seats):
             raise ConfigError(f"task {task}: needs order or seats")
-        if "rotate" in t:
-            if not isinstance(t["rotate"], list) or not set(t["rotate"]) <= set(t.get("order", [])):
-                raise ConfigError(f"task {task}: rotate must be a list inside order")
+        for key in ("order", "rotate"):
+            if key in t and not (isinstance(t[key], list) and all(isinstance(x, str) for x in t[key])):
+                raise ConfigError(f"task {task}: {key} must be a list of alias names")
+        for alias, flags in t.get("extra", {}).items():
+            if not (isinstance(flags, list) and all(isinstance(x, str) for x in flags)):
+                raise ConfigError(f"task {task}: extra.{alias} must be a list of strings")
+        for key in ("timeout", "stall"):
+            if key in t and parse_duration(t[key]) <= 0:
+                raise ConfigError(f"task {task}: {key} must be positive")
+        for seat, alias in seats.items():
+            if seat in SEAT_MODEL and not SEAT_MODEL[seat].search(aliases[alias]["model"]):
+                raise ConfigError(f"task {task}: seat {seat!r} must run its own model, not {aliases[alias]['model']!r}")
+        if t.get("rotate") and not set(t["rotate"]) <= set(t.get("order", [])):
+            raise ConfigError(f"task {task}: rotate {t['rotate']} must be inside order {t.get('order', [])}; "
+                              "set rotate = [] in your override to turn rotation off")
     allow = cfg.get("privacy", {}).get("allow")
     if allow is not None and not isinstance(allow, list):
         raise ConfigError("[privacy] allow must be a list")
     shims = cfg.get("shims", {})
     for key in ("commands", "wrap_all"):
+        if not isinstance(shims.get(key, []), list):
+            raise ConfigError(f"[shims] {key} must be a list of command names")
         for name in shims.get(key, []):
             if not valid_shim_name(name):
                 raise ConfigError(f"[shims] {key}: {name!r} must be a plain command name")
-    limit = cfg.get("defaults", {}).get("test_timeout", 900)
-    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit <= 0:
-        raise ConfigError("[defaults] test_timeout must be a positive number of seconds")
+    defaults = cfg.get("defaults", {})
+    limit = defaults.get("test_timeout", 900)
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not 1 <= limit < float("inf"):
+        raise ConfigError("[defaults] test_timeout must be a number of seconds, at least 1 (0 would disable the timeout)")
+    for key in ("timeout", "stall", "heartbeat", "reset_guess"):
+        if key in defaults and parse_duration(defaults[key]) <= 0:
+            raise ConfigError(f"[defaults] {key} must be positive")
+    for cli, rx in cfg.get("limits", {}).items():
+        try:
+            re.compile(rx)
+        except (re.error, TypeError) as e:
+            raise ConfigError(f"[limits] {cli}: bad regex: {e}")
 
 
 def repo_root(repo):
@@ -243,13 +312,24 @@ def load_config(repo, routing=None):
     if not path.exists():
         raise ConfigError(f"routing file not found: {path}")
     cfg = load_toml(path)
+    check_layer(cfg, path)
     root = repo_root(repo)
-    seen = []
+    seen, allows = [], []
     for base in (root, Path(repo)):
         override = base / ".agents" / "routing.toml"
         if override not in seen and override.exists():
             seen.append(override)
-            cfg = merge_config(cfg, load_toml(override))
+            layer = load_toml(override)
+            check_layer(layer, override)
+            cfg = merge_config(cfg, layer)
+            if "allow" in layer.get("privacy", {}):
+                if not isinstance(layer["privacy"]["allow"], list):
+                    raise ConfigError(f"{override}: [privacy] allow must be a list")
+                allows.append(layer["privacy"]["allow"])
+    if len(allows) > 1:
+        # A sub-directory override may narrow the repository root's privacy rule, never widen it.
+        common = [x for x in allows[0] if all(x in a for a in allows[1:])]
+        cfg["privacy"]["allow"] = ["none"] if any("none" in a for a in allows) or not common else common
     validate_config(cfg)
     return cfg
 
@@ -459,6 +539,8 @@ def make_shims(directory, commands):
             raise ConfigError(f"shim command {name!r} must be a plain command name")
     directory.mkdir(parents=True, exist_ok=True)
     script = directory / "agent-run-shim"
+    if script.is_symlink() or (script.exists() and "Generated by agent-run" not in script.read_text(errors="replace")):
+        raise ConfigError(f"shim path {script} exists and is not launcher-owned")
     script.write_text(SHIM_SCRIPT)
     script.chmod(0o755)
     for name in commands:
@@ -499,6 +581,8 @@ def candidates(cfg, task, args, counter):
         order = [a for a in order if aliases[a]["cli"] != wcli]
     if args.cli:
         order = [a for a in order if aliases[a]["cli"] == args.cli]
+    if not order:
+        raise ConfigError(f"--cli/--writer remove every candidate for task {task}")
     allow = cfg.get("privacy", {}).get("allow")
     if allow is not None:
         if "none" in allow:
@@ -511,6 +595,9 @@ def candidates(cfg, task, args, counter):
 # ---------------------------------------------------------------- watching one attempt
 def git_digest(cwd, skip=None):
     """Fingerprint of the checkout: HEAD plus the size and mtime of every changed or untracked file."""
+    top = str(repo_root(cwd))
+    if skip and (top + os.sep).startswith(skip):
+        skip = None  # a --worktree checkout lives inside the out dir; its files are the signal
     try:
         status = subprocess.run(["git", "-C", cwd, "status", "--porcelain=v1", "-z", "-uall"],
                                 capture_output=True, timeout=20)
@@ -526,7 +613,7 @@ def git_digest(cwd, skip=None):
         if len(entry) < 4:
             continue
         path = entry[3:].decode("utf-8", "replace")
-        full = os.path.join(cwd, path)
+        full = os.path.join(top, path)  # porcelain paths are relative to the repository root
         if skip and full.startswith(skip):
             continue
         try:
@@ -567,7 +654,24 @@ def group_alive(pgid):
 
 
 def kill_group(proc, grace=5.0):
-    """Terminate the leader's whole process group; SIGKILL whatever outlives the grace period."""
+    """Terminate the leader's whole process group; SIGKILL whatever outlives the grace period.
+
+    Termination signals are held back meanwhile, so a second SIGTERM/SIGHUP cannot abort the escalation."""
+    held = {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    try:
+        _kill_group(proc, grace)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
+def reap(proc):
+    """Nothing the attempt started may outlive it, whether the leader exited or not."""
+    if proc.poll() is None or group_alive(proc.pid):
+        kill_group(proc, grace=5.0 if proc.poll() is None else 2.0)
+
+
+def _kill_group(proc, grace):
     pgid = proc.pid
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
@@ -635,6 +739,10 @@ def run_attempt(ctx, alias, spec, cfg, task_cfg, attempt, remaining):
     env = child_env(os.environ, spec["cli"], ctx)
     log, err = ctx["out"] / "run.log", ctx["out"] / "run.err"
     start = time.monotonic()
+    deadline = start + remaining
+    poll = float(os.environ.get("AGENT_RUN_POLL_SECONDS", "2"))
+    git_every = float(os.environ.get("AGENT_RUN_GIT_POLL_SECONDS", "60"))
+    heartbeat = parse_duration(cfg["defaults"].get("heartbeat", "30s"))
     write_status(ctx, "running", cli=spec["cli"], model=spec["model"], attempt=attempt)
     kind = None
     proc = None
@@ -648,16 +756,13 @@ def run_attempt(ctx, alias, spec, cfg, task_cfg, attempt, remaining):
                 if use_stdin:
                     stdin.close()
             ctx["proc"] = proc
-            poll = float(os.environ.get("AGENT_RUN_POLL_SECONDS", "2"))
-            git_every = float(os.environ.get("AGENT_RUN_GIT_POLL_SECONDS", "60"))
-            heartbeat = parse_duration(cfg["defaults"].get("heartbeat", "30s"))
-            skip = str(ctx["out"]) + os.sep
-            last_sizes, last_activity, last_cpu = None, time.monotonic(), None
-            last_git, last_git_at, last_beat = git_digest(str(ctx["cwd"]), skip), time.monotonic(), time.monotonic()
-            try:
+            try:  # from here on, nothing may leave the process group running
+                skip = str(ctx["out"]) + os.sep
+                last_sizes, last_activity, last_cpu = None, time.monotonic(), None
+                last_git, last_git_at, last_beat = git_digest(str(ctx["cwd"]), skip), time.monotonic(), time.monotonic()
                 while True:
                     try:
-                        proc.wait(timeout=poll)
+                        proc.wait(timeout=max(0.05, min(poll, deadline - time.monotonic())))
                         break
                     except subprocess.TimeoutExpired:
                         pass
@@ -675,7 +780,7 @@ def run_attempt(ctx, alias, spec, cfg, task_cfg, attempt, remaining):
                         last_git_at = now
                         if digest is not None and digest != last_git:
                             last_git, last_activity = digest, now
-                    if now - start > remaining:
+                    if now >= deadline:
                         kind = "timeout"
                     elif now - last_activity > ctx["stall"]:
                         kind = "stall"
@@ -685,9 +790,7 @@ def run_attempt(ctx, alias, spec, cfg, task_cfg, attempt, remaining):
                         write_status(ctx, "running", cli=spec["cli"], model=spec["model"], attempt=attempt)
                         last_beat = now
             finally:
-                # A killed attempt, an interrupt, or a normal exit: nothing from this attempt may outlive it.
-                if proc.poll() is None or group_alive(proc.pid):
-                    kill_group(proc, grace=5.0 if proc.poll() is None else 2.0)
+                reap(proc)
     except FileNotFoundError:
         return "missing", 127, time.monotonic() - start, f"{argv[0]}: command not found"
     seconds = time.monotonic() - start
@@ -700,7 +803,7 @@ def run_attempt(ctx, alias, spec, cfg, task_cfg, attempt, remaining):
         if spec["cli"] == "claude" and "--output-format" in argv:
             extract_claude_result(log, ctx["out"] / "last.md")
         return "ok", rc, seconds, None
-    text = tail_text(err) + "\n" + tail_text(log, STDOUT_TAIL.get(spec["cli"], 2048))
+    text = tail_text(err, STDERR_TAIL) + "\n" + tail_text(log, STDOUT_TAIL.get(spec["cli"], 2048))
     rx = cfg.get("limits", {}).get(spec["cli"])
     if rx:
         m = re.search(rx, text, re.I)
@@ -730,6 +833,7 @@ def reset_for(ctx, spec, matched, cfg, now):
 
 # ---------------------------------------------------------------- the run
 def finish(ctx, rc, marker, cli=None, model=None, extra=""):
+    extra = " ".join(str(extra).splitlines())
     line = f"EXIT={rc} CLI={cli or '-'} MODEL={model or '-'}"
     try:
         atomic_write(ctx["out"] / ".end", f"{line}\n{marker}\n" + (f"{extra}\n" if extra else ""))
@@ -798,10 +902,11 @@ def execute(args):
 
     out = ctx["out"]
     out.mkdir(parents=True, exist_ok=True)
-    try:
-        (out / ".end").unlink()
-    except FileNotFoundError:
-        pass
+    for stale in [out / ".end", out / "last.md", out / "run.log", out / "run.err", *out.glob("run.[0-9]*")]:
+        try:  # a reused --out must never show an earlier run's answer next to this run's DONE
+            stale.unlink()
+        except FileNotFoundError:
+            pass
     last = None
 
     def terminated(*_):
@@ -824,8 +929,8 @@ def execute(args):
         write_status(ctx, "starting")
 
         if not order:
-            finish(ctx, EXIT_PRIVACY, "BLOCKED", extra="reason=no allowed CLI (privacy or --cli/--writer filter)")
-            print("agent-run: no model is allowed for this repo and task", file=sys.stderr)
+            finish(ctx, EXIT_PRIVACY, "BLOCKED", extra="reason=privacy: [privacy] allow leaves no model for this task")
+            print("agent-run: [privacy] allow leaves no model for this repo and task", file=sys.stderr)
             return EXIT_PRIVACY
 
         # Wait for the earliest reset when every candidate CLI is cooling down.
@@ -858,11 +963,12 @@ def execute(args):
             alias = avail[0]
             spec = aliases[alias]
             remaining = P["timeout"] - (time.monotonic() - started)
-            if remaining < 1:
+            if remaining <= 0:
                 finish(ctx, EXIT_TIMEOUT, "STOP", last and last[0], last and last[1], "reason=run timeout budget used")
                 return EXIT_TIMEOUT
             attempt += 1
             tried.add(alias)
+            (out / "last.md").unlink(missing_ok=True)
             last = (spec["cli"], spec["model"])
             kind, rc, seconds, matched = run_attempt(ctx, alias, spec, cfg, task_cfg, attempt, remaining)
             ended = utcnow()
@@ -871,6 +977,11 @@ def execute(args):
                 "ts": iso(ended), "bot": bot, "task": task, "cli": spec["cli"], "alias": alias,
                 "model": spec["model"], "repo": str(repo), "run_id": P["run_id"], "attempt": attempt,
                 "exit_code": rc, "duration_s": round(seconds, 2), "result": kind})
+            for suffix in ("log", "err", "md"):
+                src = out / (f"run.{suffix}" if suffix != "md" else "last.md")
+                if src.exists():
+                    name = f"run.{attempt}.{alias}.{suffix}" if suffix != "md" else f"run.{attempt}.{alias}.last.md"
+                    shutil.copyfile(src, out / name)
             if kind == "ok":
                 finish(ctx, 0, "DONE", spec["cli"], spec["model"])
                 return EXIT_DONE
@@ -878,8 +989,9 @@ def execute(args):
                 finish(ctx, EXIT_TIMEOUT, "STOP", spec["cli"], spec["model"], "reason=timeout")
                 return EXIT_TIMEOUT
             if kind == "error":
-                finish(ctx, rc or EXIT_STOP, "STOP", spec["cli"], spec["model"], "reason=cli exited non-zero")
-                return rc or EXIT_STOP
+                code = rc if rc and rc not in RESERVED_EXITS else EXIT_STOP
+                finish(ctx, code, "STOP", spec["cli"], spec["model"], f"reason=cli exited non-zero cli_exit={rc}")
+                return code
             reset = None
             if kind == "limit":
                 when, guess = reset_for(ctx, spec, matched, cfg, ended)
@@ -888,10 +1000,6 @@ def execute(args):
                     "ts": iso(ended), "bot": bot, "task": task, "cli": spec["cli"], "model": spec["model"],
                     "repo": str(repo), "run_id": P["run_id"], "exit_code": rc, "reset_at": iso(when),
                     "reset_guess": guess, "matched_text": (matched or "")[:400]})
-            for suffix in ("log", "err"):
-                src = out / f"run.{suffix}"
-                if src.exists():
-                    shutil.copyfile(src, out / f"run.{attempt}.{alias}.{suffix}")
             if failover:
                 continue
             if kind == "limit":
@@ -914,8 +1022,8 @@ def execute(args):
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(sig, signal.SIG_IGN)
         proc = ctx.get("proc")
-        if proc and proc.poll() is None:
-            kill_group(proc)
+        if proc:
+            reap(proc)
         finish(ctx, 143, "STOP", last and last[0], last and last[1], "reason=agent-run terminated")
         return 143
     except ConfigError as e:
@@ -933,6 +1041,7 @@ def launch_tmux(args):
     run_id, out, repo = P["run_id"], P["out"], P["repo"]
     name = f"agentrun-{slug(repo.name)}-{slug(args.task)}-{run_id}".replace(".", "-")
     out.mkdir(parents=True, exist_ok=True)
+    (out / ".end").unlink(missing_ok=True)  # a lead polling .end must not read the previous run's
     prompt_file = out / "prompt.in"
     prompt_file.write_text(P["prompt"])
     inner = [sys.executable, str(Path(__file__).resolve()), args.task, "--repo", str(repo), "--run-id", run_id,
@@ -947,11 +1056,14 @@ def launch_tmux(args):
     inner.append("--wait" if args.wait else "--no-wait")
     if args.worktree:
         inner.append("--worktree")
-    env_pairs = [f"{k}={v}" for k, v in os.environ.items()
+    env_pairs = [f"{k}={Path(v).resolve() if k == 'AGENT_RUN_ROUTING' else v}" for k, v in os.environ.items()
                  if k in ("PATH", "HOME", "AGENT_BOT", "CODEX_HOME", "XDG_STATE_HOME") or k.startswith("AGENT_RUN_")]
     env_pairs.append(f"AGENT_RUN_STATE_DIR={state_dir()}")
     command = shlex.join(["env", *env_pairs, *inner])
-    res = subprocess.run(["tmux", "new-session", "-d", "-s", name, "-c", str(repo), command])
+    try:
+        res = subprocess.run(["tmux", "new-session", "-d", "-s", name, "-c", str(repo), command])
+    except FileNotFoundError:
+        raise ConfigError("tmux is not installed or not on PATH")
     if res.returncode:
         raise ConfigError("tmux new-session failed")
     print(json.dumps({"tmux_session": name, "run_id": run_id, "out": str(out)}))
@@ -992,6 +1104,13 @@ def main(argv=None):
         return execute(args)
     except ConfigError as e:
         print(f"agent-run: {e}", file=sys.stderr)
+        if args.out and not args.dry_run:  # a caller polling --out for .end must not wait forever
+            try:
+                out = Path(args.out).resolve()
+                out.mkdir(parents=True, exist_ok=True)
+                atomic_write(out / ".end", f"EXIT={EXIT_USAGE} CLI=- MODEL=-\nSTOP\nreason={' '.join(str(e).splitlines())}\n")
+            except OSError:
+                pass
         return EXIT_USAGE
 
 
