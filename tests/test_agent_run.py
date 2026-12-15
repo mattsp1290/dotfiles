@@ -33,7 +33,7 @@ f="$STUB_DIR/calls/$(date +%s%N)-$name-$$"
 {
   echo "ARGV: $*"
   echo "CWD: $PWD"
-  for v in AGENT_RUN AGENT_RUN_ID AGENT_RUN_EXPECTED_SECONDS AGENT_RUN_CLI AGENT_BOT DD_INSTRUMENT_SERVICE_WITH_APM CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY OPENAI_API_KEY; do
+  for v in AGENT_RUN AGENT_RUN_ID AGENT_RUN_EXPECTED_SECONDS AGENT_RUN_CLI AGENT_BOT DD_INSTRUMENT_SERVICE_WITH_APM CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY OPENAI_API_KEY CLAUDECODE ANTHROPIC_BASE_URL OPENAI_BASE_URL; do
     val=$(printenv $v || echo "<unset>")
     echo "$v=$val"
   done
@@ -47,7 +47,11 @@ case "$mode" in
   ok) echo "stub $name ok"; exit 0 ;;
   limit) cat "$STUB_DIR/limit.$name" >&2; exit 1 ;;
   error) echo "boom" >&2; exit 3 ;;
+  noise) echo "FAILED test_retry: got 429 rate limit exceeded from local fixture"; exit 3 ;;
+  kill) kill -9 $$ ;;
+  stream) echo '{"type":"system","subtype":"init"}'; echo '{"type":"result","subtype":"success","is_error":false,"result":"final answer"}'; exit 0 ;;
   stall) echo "started"; sleep 60 ;;
+  slow) sleep 2; echo done; exit 0 ;;
   hang) while :; do echo tick; sleep 0.2; done ;;
 esac
 """
@@ -60,6 +64,7 @@ exit 0
 
 class Sandbox:
     def __init__(self, test):
+        self.addCleanup = test.addCleanup
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="agent-run-test-"))
         test.addCleanup(shutil.rmtree, self.dir, True)
         self.home = self.dir / "home"
@@ -72,8 +77,10 @@ class Sandbox:
         for name in ("claude", "codex", "agy"):
             self.install_stub(name)
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "tracked.txt").write_text("v0\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "tracked.txt"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t",
-                        "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+                        "commit", "-q", "-m", "init"], check=True)
         self.prompt = self.dir / "prompt.md"
         self.prompt.write_text("do the thing\n")
         self.env = {
@@ -92,13 +99,38 @@ class Sandbox:
         if limit_text:
             (self.stub / f"limit.{name}").write_text(limit_text)
 
-    def run(self, task, *extra, env=None, timeout=60, out=None):
-        cmd = [sys.executable, str(SCRIPT), task, "--repo", str(self.repo), "--prompt-file", str(self.prompt)]
+    def command(self, task, extra, out=None, repo=None):
+        cmd = [sys.executable, str(SCRIPT), task, "--repo", str(repo or self.repo), "--prompt-file", str(self.prompt)]
         if out:
             cmd += ["--out", str(out)]
+        return cmd + list(extra)
+
+    def run(self, task, *extra, env=None, timeout=60, out=None, repo=None):
         e = dict(self.env)
         e.update(env or {})
-        return subprocess.run(cmd + list(extra), env=e, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(self.command(task, extra, out, repo), env=e, capture_output=True, text=True, timeout=timeout)
+
+    def popen(self, task, *extra, env=None, out=None):
+        e = dict(self.env)
+        e.update(env or {})
+        proc = subprocess.Popen(self.command(task, extra, out), env=e, stdout=subprocess.DEVNULL, stderr=open(self.dir / 'popen.err', 'ab'))
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        return proc
+
+    def stub_script(self, name, body):
+        self.install_stub(name, "#!/bin/sh\ncat > /dev/null\n" + body)
+
+    def wait_for(self, predicate, seconds=15):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def override(self, text):
+        (self.repo / ".agents").mkdir(exist_ok=True)
+        (self.repo / ".agents" / "routing.toml").write_text(text)
 
     def calls(self, name=None):
         out = []
@@ -290,7 +322,7 @@ class Failover(unittest.TestCase):
 
     def test_limit_without_a_reset_time_guesses_and_says_so(self):
         box = Sandbox(self)
-        box.mode("codex", "limit", "rate limit exceeded\n")
+        box.mode("codex", "limit", "usage limit reached\n")
         box.run("implement")
         rec = box.jsonl("limits.jsonl")[0]
         self.assertTrue(rec["reset_guess"])
@@ -410,7 +442,7 @@ class Watchdogs(unittest.TestCase):
         env = dict(os.environ, PATH=f"{shims}:{box.bin}:/usr/bin:/bin", AGENT_RUN_TEST_TIMEOUT="1")
         def go(*cmd):
             start = time.monotonic()
-            rc = subprocess.run(cmd, env=env, capture_output=True).returncode
+            rc = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
             return rc, time.monotonic() - start
         rc, took = go("pytest", "-q")
         self.assertEqual(rc, 124)
@@ -556,6 +588,272 @@ class Parsing(unittest.TestCase):
         self.assertIsNone(ar.parse_agy_usage("nothing"))
 
 
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def read_pid(path):
+    return int(pathlib.Path(path).read_text().strip())
+
+
+class Teardown(unittest.TestCase):
+    def test_descendants_that_ignore_sigterm_are_killed_before_the_run_ends(self):
+        box = Sandbox(self)
+        box.stub_script("codex", "sh -c 'trap \"\" TERM; echo $$ > \"$STUB_DIR/orphan.pid\"; sleep 30' &\necho started\nsleep 60\n")
+        res = box.run("fix", "--model", "sol", "--stall", "2s", "--timeout", "30s")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        pid = read_pid(box.stub / "orphan.pid")
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertFalse(alive(pid))
+
+    def test_shimmed_test_commands_stay_in_the_agents_group_and_die_with_it(self):
+        box = Sandbox(self)
+        (box.bin / "pytest").write_text('#!/bin/sh\necho $$ > "$STUB_DIR/pytest.pid"\nsleep 30\n')
+        (box.bin / "pytest").chmod(0o755)
+        box.stub_script("codex", "pytest &\necho started\nsleep 60\n")
+        res = box.run("fix", "--model", "sol", "--stall", "2s", "--timeout", "30s")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        pid = read_pid(box.stub / "pytest.pid")
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertFalse(alive(pid))
+
+    def test_sigterm_while_waiting_for_a_reset_still_writes_end(self):
+        box = Sandbox(self)
+        ar.set_cooldown(box.state, "claude", dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=2), {})
+        out = box.dir / "waitout"
+        proc = box.popen("review", "--seat", "opus", "--wait", "--max-wait", "100h", out=out)
+        self.assertTrue(box.wait_for(lambda: (out / "STATUS.md").exists() and "waiting-for-reset" in (out / "STATUS.md").read_text()))
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=20), 143)
+        end = (out / ".end").read_text()
+        self.assertIn("STOP", end)
+        self.assertIn("terminated", end)
+
+    def test_sighup_kills_the_child_and_writes_end(self):
+        box = Sandbox(self)
+        box.mode("codex", "hang")
+        out = box.dir / "hupout"
+        proc = box.popen("fix", "--model", "sol", out=out)
+        self.assertTrue(box.wait_for(lambda: bool(box.calls("codex"))))
+        child = int(box.calls("codex")[0]["PID"])
+        self.addCleanup(lambda: alive(child) and os.kill(child, signal.SIGKILL))
+        proc.send_signal(signal.SIGHUP)
+        self.assertEqual(proc.wait(timeout=20), 143)
+        self.assertIn("STOP", (out / ".end").read_text())
+        self.assertFalse(alive(child))
+
+    def test_an_old_end_file_does_not_survive_into_a_new_run(self):
+        box = Sandbox(self)
+        out = box.dir / "reused"
+        out.mkdir()
+        (out / ".end").write_text("EXIT=0 CLI=codex MODEL=old\nDONE\n")
+        box.mode("codex", "slow")
+        proc = box.popen("fix", "--model", "sol", out=out)
+        self.assertTrue(box.wait_for(lambda: bool(box.calls("codex"))))
+        self.assertFalse((out / ".end").exists())
+        self.assertEqual(proc.wait(timeout=30), 0)
+        self.assertIn("MODEL=gpt-6.2-sol", (out / ".end").read_text())
+
+    def test_a_signal_death_is_reported_as_128_plus_the_signal(self):
+        self.assertEqual(ar.exit_code(-9), 137)
+        self.assertEqual(ar.exit_code(3), 3)
+        box = Sandbox(self)
+        box.mode("codex", "kill")
+        res = box.run("fix", "--model", "sol")
+        self.assertEqual(res.returncode, 137)
+        self.assertIn("EXIT=137", (box.single_run_dir() / ".end").read_text())
+
+
+class Progress(unittest.TestCase):
+    def test_silent_edits_to_an_already_dirty_file_count_as_progress(self):
+        box = Sandbox(self)
+        box.stub_script("claude", 'for i in 1 2 3 4 5 6; do sleep 1; echo "edit $i" >> tracked.txt; done\n')
+        res = box.run("design", "--model", "fable", "--stall", "2s", "--timeout", "60s", env={"AGENT_RUN_GIT_POLL_SECONDS": "0.5"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(box.jsonl("runs.jsonl")[0]["result"], "ok")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs /proc")
+    def test_cpu_work_counts_as_progress(self):
+        box = Sandbox(self)
+        busy = f"{sys.executable} -c 'import time; t = time.time()\nwhile time.time() - t < 3.5: pass'\n"
+        box.stub_script("codex", busy)
+        res = box.run("fix", "--model", "sol", "--stall", "1s", "--timeout", "60s", env={"AGENT_RUN_GIT_POLL_SECONDS": "600"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(box.jsonl("runs.jsonl")[0]["result"], "ok")
+
+    def test_every_candidate_stalling_is_stop_not_blocked(self):
+        box = Sandbox(self)
+        for name in ("claude", "codex", "agy"):
+            box.mode(name, "stall")
+        res = box.run("design", "--stall", "1s", "--timeout", "120s")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual([r["result"] for r in box.jsonl("runs.jsonl")], ["stall"] * 3)
+        end = (box.single_run_dir() / ".end").read_text().splitlines()
+        self.assertEqual(end[1], "STOP")
+
+    def test_claude_streams_events_and_the_final_answer_lands_in_last_md(self):
+        box = Sandbox(self)
+        box.mode("claude", "stream")
+        out = box.dir / "streamout"
+        self.assertEqual(box.run("design", "--model", "fable", out=out).returncode, 0)
+        argv = box.calls("claude")[0]["ARGV"]
+        self.assertIn("--output-format stream-json --verbose", argv)
+        self.assertEqual((out / "last.md").read_text(), "final answer\n")
+
+
+class LimitDetection(unittest.TestCase):
+    def test_a_status_code_in_ordinary_output_is_not_a_usage_limit(self):
+        box = Sandbox(self)
+        box.mode("codex", "noise")
+        res = box.run("implement")
+        self.assertEqual(res.returncode, 3)
+        self.assertEqual([c["cli"] for c in box.calls()], ["codex"])
+        self.assertEqual(box.jsonl("limits.jsonl"), [])
+        self.assertFalse((box.state / "cooldown").exists())
+
+    def test_a_pinned_run_that_hits_a_limit_reports_the_reset_in_end(self):
+        box = Sandbox(self)
+        box.mode("codex", "limit", f"usage limit, try again at {FAR}\n")
+        self.assertEqual(box.run("fix", "--model", "sol").returncode, 75)
+        self.assertIn(f"reset_at={FAR}", (box.single_run_dir() / ".end").read_text())
+
+    def test_cooldown_never_shortens_an_active_one(self):
+        state = pathlib.Path(tempfile.mkdtemp(prefix="cooldown-"))
+        self.addCleanup(shutil.rmtree, state, True)
+        far = dt.datetime(2099, 2, 1, tzinfo=dt.timezone.utc)
+        near = dt.datetime(2099, 1, 1, tzinfo=dt.timezone.utc)
+        ar.set_cooldown(state, "codex", far, {})
+        self.assertEqual(ar.set_cooldown(state, "codex", near, {}), far)
+        self.assertEqual(ar.read_cooldown(state, "codex"), far)
+        later = dt.datetime(2099, 3, 1, tzinfo=dt.timezone.utc)
+        self.assertEqual(ar.set_cooldown(state, "codex", later, {}), later)
+
+    def test_reset_parsing_edge_cases(self):
+        now = dt.datetime(2026, 12, 14, 12, 0, tzinfo=dt.timezone.utc)
+        def at(text, when=now):
+            got = ar.parse_reset(text, when)
+            return got.strftime("%Y-%m-%dT%H:%M") if got else None
+        self.assertEqual(at("please try again in 45m"), "2026-12-14T12:45")
+        self.assertEqual(at("Usage limit reached in your workspace. Try again in 2 hours."), "2026-12-14T14:00")
+        self.assertEqual(at("2026-12-14T02:00:00Z ERROR: hit your weekly limit - resets Dec 20, 4pm (UTC)"), "2026-12-20T16:00")
+        self.assertEqual(at("2026-12-14T02:00:00Z quota; retry at 2026-12-14T20:30:00Z"), "2026-12-14T20:30")
+        at("resets Feb 29, 4pm (UTC)", dt.datetime(2028, 3, 5, tzinfo=dt.timezone.utc))  # must not raise
+        naive = "Gemini Models\tFive Hour Limit Remaining\t0%\t2026-12-15T02:20:09\n"
+        self.assertEqual(ar.parse_agy_usage(naive).isoformat(), "2026-12-15T02:20:09+00:00")
+
+    def test_agy_usage_is_asked_when_the_limit_message_has_only_a_past_timestamp(self):
+        box = Sandbox(self)
+        box.run("implement")  # next primary is agy
+        (box.stub / "agy-usage.txt").write_text("Gemini Models\tFive Hour Limit Remaining\t0%\t2099-01-01T05:00:00Z\n")
+        box.mode("agy", "limit", "2026-01-01T00:00:00Z RESOURCE_EXHAUSTED: quota exceeded\n")
+        self.assertEqual(box.run("implement").returncode, 0)
+        rec = box.jsonl("limits.jsonl")[0]
+        self.assertEqual((rec["reset_at"], rec["reset_guess"]), ("2099-01-01T05:00:00Z", False))
+
+
+class Guards(unittest.TestCase):
+    def test_a_repo_subdirectory_still_picks_up_the_repos_privacy_override(self):
+        box = Sandbox(self)
+        box.override('[privacy]\nallow = ["none"]\n')
+        sub = box.repo / "sub" / "deep"
+        sub.mkdir(parents=True)
+        self.assertEqual(box.run("fix", repo=sub).returncode, 78)
+        self.assertEqual(box.calls(), [])
+
+    def test_review_seats_cannot_be_pinned_or_remapped_to_another_family(self):
+        box = Sandbox(self)
+        res = box.run("review", "--seat", "opus", "--model", "neon")
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(box.calls(), [])
+        box.override('[task.review.seats]\nopus = "neon"\n')
+        res = box.run("review", "--seat", "opus", "--dry-run")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("own family", res.stderr)
+
+    def test_shim_names_are_validated_and_real_files_are_never_replaced(self):
+        box = Sandbox(self)
+        victim = box.dir / "victim"
+        victim.write_text("keep me\n")
+        box.override(f'[shims]\ncommands = ["{victim}"]\n')
+        self.assertEqual(box.run("fix", "--dry-run").returncode, 2)
+        self.assertEqual(victim.read_text(), "keep me\n")
+        for bad in ("../x", "a/b", "", "agent-run-shim", "-x"):
+            with self.assertRaises(ar.ConfigError, msg=bad):
+                ar.make_shims(box.dir / "shims-x", [bad])
+        shims = box.dir / "shims-y"
+        shims.mkdir()
+        (shims / "pytest").write_text("real file\n")
+        with self.assertRaises(ar.ConfigError):
+            ar.make_shims(shims, ["pytest"])
+        self.assertEqual((shims / "pytest").read_text(), "real file\n")
+
+    def test_test_timeout_must_be_positive(self):
+        box = Sandbox(self)
+        box.override("[defaults]\ntest_timeout = 0\n")
+        res = box.run("fix", "--dry-run")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("test_timeout", res.stderr)
+
+    def test_shim_covers_global_options_custom_commands_and_npm_run_test(self):
+        box = Sandbox(self)
+        shims = box.dir / "shims"
+        ar.make_shims(shims, ar.DEFAULT_SHIMS + ["mytool"])
+        for name in ("cargo", "go", "npm", "mytool"):
+            (box.bin / name).write_text("#!/bin/sh\nsleep 3\n")
+            (box.bin / name).chmod(0o755)
+        env = dict(os.environ, PATH=f"{shims}:{box.bin}:/usr/bin:/bin", AGENT_RUN_TEST_TIMEOUT="1")
+        def rc(*cmd, extra=None):
+            return subprocess.run(cmd, env={**env, **(extra or {})}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        self.assertEqual(rc("cargo", "+nightly", "test", "-q"), 124)
+        self.assertEqual(rc("go", "-C", "sub", "test", "./..."), 124)
+        self.assertEqual(rc("npm", "run", "test:unit"), 124)
+        self.assertEqual(rc("mytool", "x"), 0)
+        self.assertEqual(rc("mytool", "x", extra={"AGENT_RUN_SHIM_WRAP": "mytool"}), 124)
+
+    def test_rejected_and_pinned_runs_do_not_use_up_a_rotation_slot(self):
+        box = Sandbox(self)
+        self.assertEqual(box.run("implement", "--timeout", "soon").returncode, 2)
+        self.assertEqual(box.run("implement", "--model", "sol").returncode, 0)
+        self.assertEqual(box.run("implement", "--model", "sol").returncode, 0)
+        self.assertEqual(box.run("implement").returncode, 0)
+        self.assertEqual(box.run("implement").returncode, 0)
+        self.assertEqual([r["alias"] for r in box.jsonl("runs.jsonl")], ["sol", "sol", "sol", "neon"])
+
+    def test_nested_override_tables_merge_per_key(self):
+        base = ar.load_toml(ROUTING)
+        merged = ar.merge_config(base, {"task": {"research": {"extra": {"neon": ["--effort", "low"]}}}})
+        extra = merged["task"]["research"]["extra"]
+        self.assertEqual(set(extra), {"astra", "fable", "neon"})
+
+    def test_cli_environment_overrides_are_scrubbed_per_cli(self):
+        box = Sandbox(self)
+        env = {"CLAUDECODE": "1", "ANTHROPIC_BASE_URL": "http://x", "OPENAI_BASE_URL": "http://y"}
+        box.run("design", "--model", "fable", env=env)
+        box.run("fix", "--model", "sol", env=env)
+        claude, codex = box.calls("claude")[0], box.calls("codex")[0]
+        self.assertEqual((claude["CLAUDECODE"], claude["ANTHROPIC_BASE_URL"]), ("<unset>", "<unset>"))
+        self.assertEqual(codex["OPENAI_BASE_URL"], "<unset>")
+
+    def test_tmux_checks_arguments_first_and_passes_resolved_dirs(self):
+        box = Sandbox(self)
+        box.install_stub("tmux", TMUX_STUB)
+        res = box.run("review", "--tmux")
+        self.assertEqual(res.returncode, 2)
+        self.assertFalse((box.stub / "tmux.calls").exists())
+        xdg = box.dir / "xdg"
+        res = box.run("fix", "--tmux", env={"AGENT_RUN_STATE_DIR": "", "XDG_STATE_HOME": str(xdg)})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        info = json.loads(res.stdout)
+        self.assertTrue(info["out"].startswith(str(xdg / "agent-run" / "runs")))
+        line = (box.stub / "tmux.calls").read_text()
+        self.assertIn(f"AGENT_RUN_STATE_DIR={xdg / 'agent-run'}", line)
+        self.assertIn(f"--out {info['out']}", line)
+
+
 class Installer(unittest.TestCase):
     def setUp(self):
         self.home = pathlib.Path(tempfile.mkdtemp(prefix="agent-run-home-"))
@@ -589,6 +887,27 @@ class Installer(unittest.TestCase):
         self.install("--set-codex-default")
         self.assertEqual(cfg.read_text(), original.replace('model = "gpt-6.1-sol"\nmodel_reasoning', 'model = "gpt-6.2-sol"\nmodel_reasoning'))
         self.assertEqual((cfg.parent / "config.toml.bak-agent-run").read_text(), original)
+
+    def test_a_symlink_pointing_elsewhere_and_an_indented_table_are_left_alone(self):
+        mine = self.home / "mine.toml"
+        mine.write_text("mine\n")
+        target = self.home / ".config" / "spark-agents" / "routing.toml"
+        target.parent.mkdir(parents=True)
+        target.symlink_to(mine)
+        res = self.install()
+        self.assertEqual(os.readlink(target), str(mine))
+        self.assertIn("Skipping", res.stderr)
+        cfg = self.home / ".codex" / "config.toml"
+        cfg.parent.mkdir(exist_ok=True)
+        original = 'model_reasoning_effort = "medium"\n  [profiles.x]\nmodel = "gpt-6.1-sol"\n'
+        cfg.write_text(original)
+        self.install("--set-codex-default")
+        self.assertEqual(cfg.read_text(), original)
+        cfg.unlink()
+        cfg.symlink_to(mine)
+        mine.write_text('model = "gpt-6.1-sol"\n')
+        self.install("--set-codex-default")
+        self.assertEqual(mine.read_text(), 'model = "gpt-6.1-sol"\n')
 
     def test_existing_real_files_are_not_overwritten(self):
         target = self.home / ".config" / "spark-agents" / "routing.toml"

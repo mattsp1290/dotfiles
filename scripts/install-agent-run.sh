@@ -1,6 +1,7 @@
 #!/bin/sh
 # Links agent-run, its routing file, the codex profiles and the agy default-model shim into $HOME.
-# Nothing is copied or overwritten: existing real files are skipped with a message.
+# Nothing is copied or overwritten: existing real files, and symlinks that point anywhere but into this
+# checkout, are skipped with a message.
 #
 #   scripts/install-agent-run.sh [--dry-run] [--set-codex-default]
 #
@@ -37,6 +38,12 @@ link() {
     echo "ok $dst"
     return 0
   fi
+  if [ -L "$dst" ]; then
+    case "$(readlink "$dst")" in
+      "$root"/*) ;;
+      *) echo "Skipping $dst because it is a symlink to $(readlink "$dst"), not to this checkout." >&2; return 0 ;;
+    esac
+  fi
   do_run mkdir -p "$(dirname "$dst")"
   do_run ln -snf "$src" "$dst"
   echo "linked $dst -> $src"
@@ -53,12 +60,16 @@ done
 
 if [ "$set_codex" = 1 ]; then
   cfg="$codex_home/config.toml"
+  if [ -L "$cfg" ]; then
+    echo "codex default left alone: $cfg is a symlink; edit its target by hand" >&2
+    cfg=/dev/null
+  fi
   tmp=$(mktemp)
   # Only the top-level model line, before the first [table]; project tables keep theirs.
-  [ -f "$cfg" ] && awk 'BEGIN { done = 0; intable = 0 }
-    /^\[/ { intable = 1 }
+  [ -f "$cfg" ] && [ "$cfg" != /dev/null ] && awk 'BEGIN { done = 0; intable = 0 }
+    /^[ \t]*\[/ { intable = 1 }
     { if (!done && !intable && $0 == "model = \"gpt-6.1-sol\"") { print "model = \"gpt-6.2-sol\""; done = 1 } else print }' "$cfg" > "$tmp"
-  if [ -f "$cfg" ] && ! cmp -s "$tmp" "$cfg"; then
+  if [ -f "$cfg" ] && [ "$cfg" != /dev/null ] && ! cmp -s "$tmp" "$cfg"; then
     if [ "$dry" = 1 ]; then
       echo "[dry-run] would set model = \"gpt-6.2-sol\" in $cfg"
     else
@@ -67,7 +78,7 @@ if [ "$set_codex" = 1 ]; then
       echo "set model = \"gpt-6.2-sol\" in $cfg (backup: $cfg.bak-agent-run)"
     fi
   else
-    echo "codex default left alone: $cfg has no top-level 'model = \"gpt-6.1-sol\"' line"
+    [ "$cfg" = /dev/null ] || echo "codex default left alone: $cfg has no top-level 'model = \"gpt-6.1-sol\"' line"
   fi
   rm -f "$tmp"
 fi
