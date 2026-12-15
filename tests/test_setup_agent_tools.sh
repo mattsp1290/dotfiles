@@ -10,7 +10,7 @@ root=$(cd "$root" && pwd -P)
 touch "$root/rules/beans.md" "$root/skills/example"
 mkdir -p "$root/pstack/skills/poteto-mode/playbooks"
 printf '%s\n' 'vanilla mode' > "$root/pstack/skills/poteto-mode/SKILL.md"
-printf '%s\n' 'orchestrate' > "$root/pstack/skills/poteto-mode/playbooks/orchestrate.md"
+printf '%s\n' 'shipping' > "$root/pstack/skills/poteto-mode/playbooks/shipping.md"
 ln -s ../pstack/skills/poteto-mode "$root/skills/poteto-mode"
 HOME="$tmp/home" DOTFILES_AGENT_ROOT="$root"; export HOME DOTFILES_AGENT_ROOT
 . ./scripts/setup-agent-tools.sh
@@ -31,7 +31,7 @@ assert_link "$HOME/.agents/pstack" "$root/pstack"
 for tool in .agents .claude .codex; do
   assert_link "$HOME/$tool/skills/poteto-mode" "$root/skills/poteto-mode"
   [ "$(cat "$HOME/$tool/skills/poteto-mode/SKILL.md")" = 'vanilla mode' ] || fail "$tool-mode"
-  [ "$(cat "$HOME/$tool/skills/poteto-mode/playbooks/orchestrate.md")" = orchestrate ] || fail "$tool-playbook"
+  [ "$(cat "$HOME/$tool/skills/poteto-mode/playbooks/shipping.md")" = shipping ] || fail "$tool-playbook"
 done
 assert_link "$HOME/.claude/rules/beans.md" "$root/rules/beans.md"
 assert_link "$HOME/.codex/rules/beans.md" "$root/rules/beans.md"
