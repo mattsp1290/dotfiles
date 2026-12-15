@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Run independent subscription CLI seats; Python 3.10+, standard library only."""
+import sys
+sys.dont_write_bytecode = True
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -11,33 +14,35 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
+from agy_seat import (agy_env, agy_preflight, agy_argv, parse_agy_response,
+                      verify_agy_model, NEON_MODEL, MODEL_IDENTITY_NOTE,
+                      LOGIN_COMMANDS, missing_cli_error, preflight_error, validate_repository_directory)
 from repository_state import repository_root, snapshot, verify, write_json
 
 ACTIVE = set()
 ACTIVE_LOCK = threading.Lock()
 STOP = threading.Event()
-SEATS = ('opus', 'sol', 'grok')
-DEFAULTS = {'opus': 'opus', 'sol': 'gpt-6.1-sol', 'grok': 'grok-4.7'}
+SEATS = ('opus', 'sol', 'agy')
+DEFAULTS = {'opus': 'opus', 'sol': 'gpt-6.1-sol', 'agy': 'gemini-4-neon-high'}
 # Keep the caller's environment intact. These changes apply only to child CLIs.
 EXCLUDE = {
     'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
     'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY', 'OPENAI_BASE_URL',
     'CODEX_API_KEY', 'CURSOR_API_KEY', 'CURSOR_AUTH_TOKEN', 'CURSOR_API_ENDPOINT',
-    'GROK_API_KEY', 'GROK_AUTH_TOKEN', 'GROK_API_ENDPOINT', 'GROK_BASE_URL',
     'XAI_API_KEY', 'XAI_BASE_URL', 'XAI_API_BASE_URL',
     'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT',
 }
 PREFIXES = ('CLAUDE_CODE_USE_', 'ANTHROPIC_CUSTOM_', 'AWS_BEARER_TOKEN_')
 
 
-def child_env():
-    return {k: v for k, v in os.environ.items()
-            if k not in EXCLUDE and not k.startswith(PREFIXES)}
+def child_env(seat=None):
+    env = {k: v for k, v in os.environ.items()
+           if k not in EXCLUDE and not k.startswith(PREFIXES)}
+    return agy_env(env) if seat == 'agy' else env
 
 
 def execute(argv, cwd, env, timeout, prompt=None):
@@ -67,35 +72,36 @@ def execute(argv, cwd, env, timeout, prompt=None):
 
 def binary(seat):
     names = {'opus': ('claude',), 'sol': ('codex',),
-             'grok': ('grok',)}[seat]
+             'agy': ('agy',)}[seat]
     for name in names:
         found = shutil.which(name)
         if found:
             return found
-    raise ValueError(f'{seat}: missing CLI ({" or ".join(names)}); install it and log in locally')
+    raise ValueError(missing_cli_error(seat, names[0], LOGIN_COMMANDS[seat]))
 
 
 def valid_model(seat, model):
     patterns = {'opus': r'(?:opus|claude-opus-[a-z0-9.-]+)',
                 'sol': r'gpt-[0-9.]+-sol',
-                'grok': r'grok-[a-z0-9.-]+'}
+                'agy': NEON_MODEL}
     if not re.fullmatch(patterns[seat], model):
         raise ValueError(f'{seat}: model must explicitly belong to the {seat} family')
 
 
 def preflight(seat, model, cwd, env):
+    validate_repository_directory(cwd)
     valid_model(seat, model)
     cli = binary(seat)
+    if seat == 'agy':
+        agy_preflight(lambda argv: execute(argv, cwd, env, 30), model, cwd, cli)
+        return cli
     if seat == 'opus':
         argv = [cli, 'auth', 'status']
-    elif seat == 'sol':
-        argv = [cli, 'login', 'status']
     else:
-        argv = [cli, 'whoami', '--format', 'json']
+        argv = [cli, 'login', 'status']
     code, out, err = execute(argv, cwd, env, 30)
     if code:
-        raise ValueError(f'{seat}: CLI/auth preflight exited {code}; check CLI version, sandbox '
-                         'network/credential access, then local login (no API keys)')
+        raise ValueError(preflight_error(seat, " ".join([Path(argv[0]).name, *argv[1:]]), code))
     if seat == 'opus':
         data = json.loads(out)
         if not isinstance(data, dict):
@@ -103,31 +109,17 @@ def preflight(seat, model, cwd, env):
         okay = data.get('loggedIn') and data.get('authMethod') == 'claude.ai'
     elif seat == 'sol':
         okay = 'logged in using chatgpt' in (out + err).lower()
-    else:
-        data = json.loads(out)
-        if not isinstance(data, dict):
-            raise ValueError('Grok auth returned an unexpected JSON shape')
-        okay = data.get('isAuthenticated') is True and data.get('hasAccessToken') is True
     if not okay:
-        raise ValueError(f'{seat}: subscription login not verified; sign in locally (no API key)')
-    if seat != 'grok':
-        help_args = [cli, 'exec', '--help'] if seat == 'sol' else [cli, '--help']
-        required = (('--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '--model', '--json', '--output-last-message')
-                    if seat == 'sol' else
-                    ('--dangerously-skip-permissions', '--print', '--model', '--effort', '--no-session-persistence', '--output-format', '--verbose'))
-        code, help_text, _ = execute(help_args, cwd, env, 30)
-        if code or any(flag not in help_text for flag in required):
-            raise ValueError(f'{seat}: CLI lacks required headless/full-access flags; update it locally')
-    if seat == 'grok':
-        code, help_text, _ = execute([cli, '--help'], cwd, env, 30)
-        required = ('--prompt-file', '--model', '--reasoning-effort', '--output-format',
-                    '--permission-mode', '--sandbox')
-        if code or any(flag not in help_text for flag in required):
-            raise ValueError('grok: update Grok CLI; required headless/full-access flags unavailable')
-        code, models, _ = execute([cli, 'models'], cwd, env, 30)
-        ids = set(re.findall(r'^\s*[-*]\s+([a-z0-9.-]+)(?:\s|$)', models, re.MULTILINE))
-        if code or model not in ids:
-            raise ValueError(f'grok: requested model {model} unavailable; inspect grok models')
+        raise ValueError(f'{seat}: subscription login required; run `{LOGIN_COMMANDS[seat]}`')
+    help_args = [cli, 'exec', '--help'] if seat == 'sol' else [cli, '--help']
+    required = (('--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '--model', '--json', '--output-last-message')
+                if seat == 'sol' else
+                ('--dangerously-skip-permissions', '--print', '--model', '--effort', '--no-session-persistence', '--output-format', '--verbose'))
+    code, help_text, _ = execute(help_args, cwd, env, 30)
+    if code:
+        raise ValueError(preflight_error(seat, ' '.join([Path(help_args[0]).name, *help_args[1:]]), code))
+    if any(flag not in help_text for flag in required):
+        raise ValueError(f'{seat}: CLI lacks required headless/full-access flags; update it locally')
     return cli
 
 
@@ -142,9 +134,7 @@ def command(seat, cli, model, response, prompt):
                 '--output-last-message', str(response), '-'], prompt
     packet = response.parent / 'request.txt'
     packet.write_text(prompt, encoding='utf-8')
-    return [cli, '--prompt-file', str(packet), '--output-format', 'json',
-            '--model', model, '--reasoning-effort', 'high',
-            '--permission-mode', 'bypassPermissions', '--sandbox', 'disabled'], None
+    return agy_argv(cli, model, packet), None
 
 
 def parse_response(seat, raw, response):
@@ -154,12 +144,9 @@ def parse_response(seat, raw, response):
             raise ValueError('CLI reported a failed turn; inspect stdout.jsonl')
         return response.read_text() if response.exists() else '', None, []
     data = json.loads(raw)
-    if seat == 'grok':
-        if not isinstance(data, dict) or data.get('stopReason') != 'end_turn' or data.get('type') == 'error':
-            raise ValueError('Grok returned an error or incomplete response; inspect stdout.jsonl')
-        usage = list(data.get('modelUsage', {}))
-        reported = data.get('model') or (usage[0] if len(usage) == 1 else None)
-        return data.get('text', ''), reported, usage
+    if seat == 'agy':
+        response_text, reported = parse_agy_response(data)
+        return response_text, reported, []
     primary = None
     # Claude can emit an event array even with --output-format json. Select the
     # terminal result, and obtain identity from its system/init event if present.
@@ -185,9 +172,10 @@ def parse_response(seat, raw, response):
 
 
 def verify_reported_model(seat, requested, reported, usage):
+    if seat == 'agy':
+        return verify_agy_model(requested, reported)
     patterns = {'opus': r'^(?:claude-)?opus(?:$|[-.])',
-                'sol': r'^gpt-[0-9.]+-sol(?:$|[-.])',
-                'grok': r'^grok-[0-9]'}
+                'sol': r'^gpt-[0-9.]+-sol(?:$|[-.])'}
     normalized = reported.lower() if reported else None
     if normalized and not re.search(patterns[seat], normalized):
         raise ValueError(f'CLI reported a different model family: {reported}')
@@ -207,8 +195,10 @@ def run_seat(seat, model, prompt, output, timeout, repo):
             'started_at': datetime.now(timezone.utc).isoformat(),
             'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(),
             'reported_model': None, 'repository': str(repo)}
+    if seat == 'agy':
+        meta['model_identity_note'] = MODEL_IDENTITY_NOTE
     try:
-        env = child_env()
+        env = child_env(seat)
         cli = preflight(seat, model, repo, env)
         response = target / 'answer.md'
         argv, stdin = command(seat, cli, model, response, prompt)
@@ -217,18 +207,25 @@ def run_seat(seat, model, prompt, output, timeout, repo):
         code, out, err = execute(argv, repo, env, timeout, stdin)
         meta['exit_code'] = code
         (target / 'stdout.jsonl').write_text(out)
-        (target / 'stderr.txt').write_text(err)
+        (target / 'stderr.txt').write_text(err, encoding='utf-8')
         if code:
             raise ValueError(f'CLI exited {code}; inspect per-seat logs')
         result, reported, usage = parse_response(seat, out, response)
-        meta.update(reported_model=reported, usage_models=usage)
         if not isinstance(result, str) or not result.strip():
             raise ValueError('CLI returned no usable final text')
         verify_reported_model(seat, model, reported, usage)
+        meta.update(reported_model=reported, usage_models=usage)
+        if reported:
+            meta.pop('model_identity_note', None)
         (target / 'response.md').write_text(result.rstrip() + '\n')
         meta.update(status='complete', reported_model=reported)
     except Exception as exc:
         meta['error'] = str(exc)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            for name, captured in (('stdout.jsonl', exc.stdout), ('stderr.txt', exc.stderr)):
+                if isinstance(captured, bytes):
+                    captured = captured.decode('utf-8', errors='replace')
+                (target / name).write_text(captured or '', encoding='utf-8')
     meta['duration_seconds'] = round(time.monotonic() - started, 2)
     (target / 'metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
     return meta
@@ -254,7 +251,7 @@ def main():
         okay = True
         for seat in seats:
             try:
-                cli = preflight(seat, models[seat], args.repo, child_env())
+                cli = preflight(seat, models[seat], args.repo, child_env(seat))
                 print(json.dumps({'seat': seat, 'status': 'ready', 'cli': cli,
                                   'requested_model': models[seat]}))
             except Exception as exc:

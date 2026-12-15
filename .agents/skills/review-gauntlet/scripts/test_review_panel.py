@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import importlib.util
 import json
 import os
 import signal
@@ -20,14 +21,23 @@ import review_panel as panel
 FAKE_CLI = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
-seat = {"claude":"opus", "codex":"sol", "grok":"grok"}[pathlib.Path(sys.argv[0]).name]
-assert not any(k in os.environ for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CURSOR_API_KEY", "GROK_API_KEY", "XAI_API_KEY", "XAI_BASE_URL", "CLAUDECODE"))
-if "status" in args or args == ["whoami", "--format", "json"]:
-    if os.getenv("FAKE_AUTH_FAIL") == seat:
+seat = {"claude":"opus", "codex":"sol", "agy":"agy"}[pathlib.Path(sys.argv[0]).name]
+assert not any(k in os.environ for k in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CURSOR_API_KEY', 'XAI_API_KEY', 'XAI_BASE_URL', 'CLAUDECODE'))
+for key in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'AGY_ADC_AUTH', 'GOOGLE_GENAI_USE_ENTERPRISE'):
+ if seat == 'agy':
+  assert key not in os.environ, key
+ else:
+  assert os.environ[key] == os.environ['TEST_EXPECT_' + key], key
+if "status" in args or args == ["usage"]:
+    if os.getenv("FAKE_AUTH_FAIL") == seat or (seat == "agy" and os.getenv("FAKE_API_AUTH")):
         print(json.dumps({"isAuthenticated":False})); sys.exit(1)
     print(json.dumps({"loggedIn":True, "authMethod":"claude.ai"}) if seat == "opus" else
-          "Logged in using ChatGPT" if seat == "sol" else json.dumps({"isAuthenticated":True, "hasAccessToken":not bool(os.getenv("FAKE_API_AUTH"))}))
+          "Logged in using ChatGPT" if seat == "sol" else "Subscription usage table")
     sys.exit(0)
+if args == ["--help"]:
+    print(os.getenv("FAKE_HELP", "-p --model --output-format --dangerously-skip-permissions"), file=sys.stderr); sys.exit(0)
+if args == ["models"]:
+    print("gemini-4-neon-high\\n gemini-4-neon-low"); sys.exit(0)
 if os.getenv("FAKE_FAIL") == seat:
     print("intentional failure", file=sys.stderr); sys.exit(7)
 if os.getenv("FAKE_SLEEP") == seat:
@@ -39,9 +49,16 @@ assert pathlib.Path.cwd() == pathlib.Path(os.environ["FAKE_REPO"])
 assert not any(flag in args for flag in ("--tools", "--deny", "--safe-mode", "--strict-mcp-config", "--mcp-config", "--setting-sources", "--ignore-user-config", "--no-subagents", "--no-memory", "--disable-web-search"))
 if os.getenv("FAKE_MUTATE") == seat:
     pathlib.Path("source.txt").write_text("changed by agent")
-request = pathlib.Path(args[args.index("--prompt-file")+1]).read_text() if seat == "grok" else sys.stdin.read()
+if seat == "agy":
+    assert sys.stdin.read() == ""
+    instruction = args[0]
+    assert len(args) == 6 and args[1] == '--model' and args[3:] == ['--dangerously-skip-permissions', '--output-format', 'json']
+    assert instruction.startswith("-p=Read the full request in ")
+    request = pathlib.Path(instruction.split(" in ", 1)[1].split(" and follow it exactly.", 1)[0]).read_text()
+else:
+    request = sys.stdin.read()
 if "You are the Opus review planner" in request:
-    report = {"correctness":["sol"], "maintainability":["grok"], "rationale":"Local change", "escalation_triggers":[]}
+    report = {"correctness":["sol"], "maintainability":["agy"], "rationale":"Local change", "escalation_triggers":[]}
 else:
     report = {"findings":[], "coverage_gaps":["Missing callers"] if os.getenv("FAKE_GAP") == seat else []}
 answer = "invalid JSON" if os.getenv("FAKE_INVALID") == seat else json.dumps(report)
@@ -57,15 +74,15 @@ if seat == "sol":
     print(answer)
 else:
     if seat == "opus": assert "--dangerously-skip-permissions" in args
-    if seat == "grok":
-        assert args[args.index("--permission-mode")+1] == "bypassPermissions"
-        assert args[args.index("--sandbox")+1] == "disabled"
-        assert args[args.index("--reasoning-effort")+1] == "high"
+    if seat == "agy":
+        assert "--dangerously-skip-permissions" in args
+        assert "--sandbox" not in args
     shape = os.getenv("FAKE_SHAPE")
-    envelope = ({"text":[] if shape == "result-list" else answer,
-                 "stopReason":os.getenv("FAKE_STOP_REASON", "end_turn"), "modelUsage":{"grok-4.7":{}}} if seat == "grok" else
+    envelope = ({"response":[] if shape == "result-list" else "" if shape == "empty" else answer,
+                 "status":os.getenv("FAKE_STATUS", "SUCCESS")} if seat == "agy" else
                 {"type":"result", "is_error":os.getenv("FAKE_ERROR") == seat, "result":[] if shape == "result-list" else answer})
-    if seat == "grok" and os.getenv("FAKE_ERROR") == seat: envelope = {"type":"error", "message":"failed"}
+    if seat == "agy" and os.getenv("FAKE_MODEL"): envelope["model"] = os.environ["FAKE_MODEL"]
+    if seat == "agy" and os.getenv("FAKE_ERROR") == seat: envelope["error"] = "failed"
     print(json.dumps([] if shape == "list" else envelope))
 '''
 
@@ -83,16 +100,19 @@ class RunnerTests(unittest.TestCase):
                         "-c", "user.email=fixture@example.com", "commit", "-qm", "fixture"], check=True)
         fakebin = self.root / "bin"
         fakebin.mkdir()
-        for name in ("claude", "codex", "grok"):
+        for name in ("claude", "codex", "agy"):
             path = fakebin / name
             path.write_text(FAKE_CLI)
             path.chmod(0o755)
         self.packet = self.root / "packet.md"
         self.packet.write_text("Review a local function. $(this is literal evidence)")
-        self.env = patch.dict(os.environ, {
+        routing = dict(GEMINI_API_KEY='fake', GOOGLE_API_KEY='fake', GOOGLE_GENAI_USE_VERTEXAI='1',
+                       GOOGLE_APPLICATION_CREDENTIALS='fake', GOOGLE_CLOUD_PROJECT='cloud-project',
+                       AGY_ADC_AUTH='1', GOOGLE_GENAI_USE_ENTERPRISE='1')
+        self.env = patch.dict(os.environ, {**routing, **{'TEST_EXPECT_' + k: v for k, v in routing.items()},
             "PATH": str(fakebin) + os.pathsep + os.environ["PATH"],
             "ANTHROPIC_API_KEY": "fake", "OPENAI_API_KEY": "fake",
-            "CURSOR_API_KEY": "fake", "GROK_API_KEY": "fake", "XAI_API_KEY": "fake",
+            "CURSOR_API_KEY": "fake", "XAI_API_KEY": "fake",
             "XAI_BASE_URL": "fake", "CLAUDECODE": "fake", "FAKE_REPO": str(self.root)})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -151,17 +171,13 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("exited 7", manifest["seats"][1]["error"])
 
     def test_auth_failure_prevents_review(self):
-        with patch.dict(os.environ, {"FAKE_AUTH_FAIL": "grok"}):
-            code, manifest = self.invoke(extra=("--seats", "grok"))
-        self.assertEqual(code, 1)
-        self.assertIn("grok login", manifest["seats"][0]["error"])
-        self.assertNotIn("command", manifest["seats"][0])
-
-    def test_grok_api_auth_cannot_replace_subscription(self):
-        with patch.dict(os.environ, {"FAKE_API_AUTH": "1"}):
-            code, manifest = self.invoke(extra=("--seats", "grok"))
-        self.assertEqual(code, 1)
-        self.assertNotIn("command", manifest["seats"][0])
+        for failure in ({"FAKE_AUTH_FAIL": "agy"}, {"FAKE_API_AUTH": "1"}):
+            with self.subTest(failure=failure), patch.dict(os.environ, failure):
+                code, manifest = self.invoke(extra=("--seats", "agy"))
+            self.assertEqual(code, 1)
+            self.assertIn("agy login", manifest["seats"][0]["error"])
+            self.assertNotIn("command", manifest["seats"][0])
+            shutil.rmtree(self.root / "output")
 
     def test_invalid_output_is_not_no_findings(self):
         with patch.dict(os.environ, {"FAKE_INVALID": "opus"}):
@@ -170,15 +186,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(manifest["seats"][0]["status"], "failed")
 
     def test_zero_exit_error_envelope_is_failure(self):
-        with patch.dict(os.environ, {"FAKE_ERROR": "grok"}):
-            code, manifest = self.invoke(extra=("--seats", "grok"))
+        with patch.dict(os.environ, {"FAKE_ERROR": "agy"}):
+            code, manifest = self.invoke(extra=("--seats", "agy"))
         self.assertEqual(code, 1)
         self.assertFalse(manifest["complete"])
 
-    def test_grok_incomplete_response_is_failure(self):
+    def test_agy_incomplete_response_is_failure(self):
         for reason in ("max_tokens", "max_turn_requests", "cancelled", "refusal"):
-            with self.subTest(reason=reason), patch.dict(os.environ, {"FAKE_STOP_REASON": reason}):
-                code, manifest = self.invoke(extra=("--seats", "grok"))
+            with self.subTest(reason=reason), patch.dict(os.environ, {"FAKE_STATUS": reason}):
+                code, manifest = self.invoke(extra=("--seats", "agy"))
                 self.assertEqual(code, 1)
                 self.assertFalse(manifest["complete"])
                 shutil.rmtree(self.root / "output")
@@ -226,8 +242,8 @@ class RunnerTests(unittest.TestCase):
             panel.decode_json('```')
 
     def test_wrong_packet_is_not_a_complete_review(self):
-        with patch.dict(os.environ, {"FAKE_WRONG_ID": "grok"}):
-            code, manifest = self.invoke(extra=("--seats", "grok"))
+        with patch.dict(os.environ, {"FAKE_WRONG_ID": "agy"}):
+            code, manifest = self.invoke(extra=("--seats", "agy"))
         self.assertEqual(code, 1)
         self.assertIn("request_id", manifest["seats"][0]["error"])
 
@@ -268,12 +284,84 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((self.root / "output/manifest.json").read_bytes(), original)
 
     def test_rejects_invalid_panels_and_cross_family_models(self):
-        for seats in ([], ["sol", "sol"], ["auto"], ["opus", "sol", "grok", "sol"]):
+        for seats in ([], ["sol", "sol"], ["auto"], ["grok"], ["opus", "sol", "agy", "sol"]):
             with self.subTest(seats=seats), self.assertRaises(ValueError):
-                panel.validate_report({"correctness": seats, "maintainability": ["grok"],
+                panel.validate_report({"correctness": seats, "maintainability": ["agy"],
                                        "rationale": "risk", "escalation_triggers": []}, "plan")
         with self.assertRaises(ValueError):
             panel.validate_model("sol", "gpt-6.2-astra")
+
+    def test_agy_model_availability_and_family(self):
+        with self.assertRaises(ValueError):
+            panel.validate_model("agy", "claude-opus-5")
+        with self.assertRaises(ValueError):
+            panel.validate_model("agy", "gemini-3-pro")
+        with self.assertRaises(panel.argparse.ArgumentTypeError):
+            panel.parse_seats("grok")
+        with self.assertRaises(ValueError):
+            panel.check_auth("agy", self.root, "gemini-4-neon-missing")
+
+    def test_seat_logs_preserve_stderr_without_metadata_leak(self):
+        evidence = 'quota exhausted; resets tomorrow café'
+        for seat in panel.SEATS:
+            for case, failure in enumerate(((7, '', evidence),
+                                           subprocess.TimeoutExpired('cli', 1, output='partial', stderr=evidence),
+                                           subprocess.TimeoutExpired('cli', 1, output=b'partial', stderr=evidence.encode()))):
+                with self.subTest(seat=seat, case=case):
+                    out = self.root / f'logs-{seat}-{case}'
+                    out.mkdir(mode=0o700)
+                    with patch.object(panel, 'check_auth', return_value={}), patch.object(panel, 'execute', side_effect=[failure]):
+                        result = panel.review(seat, panel.DEFAULT_MODELS[seat], 'packet', out, 1, 'run', 'packet', self.root)
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertEqual((out / seat / 'stderr.txt').read_text(), evidence)
+                    self.assertNotIn(evidence, json.dumps(result, ensure_ascii=False))
+                    self.assertEqual((out / seat).stat().st_mode & 0o777, 0o700)
+
+    def test_missing_binary_names_login_for_each_seat(self):
+        for seat, login in panel.LOGIN_COMMANDS.items():
+            with self.subTest(seat=seat), patch.object(panel, "execute", side_effect=FileNotFoundError):
+                with self.assertRaisesRegex(ValueError, login):
+                    panel.check_auth(seat, self.root, panel.DEFAULT_MODELS[seat])
+
+    def test_doctor_nonexistent_repo_reports_path(self):
+        for seat in panel.SEATS:
+            missing = self.root / "nonexistent"
+            output = io.StringIO()
+            with self.subTest(seat=seat), contextlib.redirect_stdout(output):
+                code = panel.main(["doctor", "--repo", str(missing), "--seats", seat])
+            self.assertEqual(code, 1)
+            self.assertIn('repository directory does not exist or is not a directory: ' + str(missing), output.getvalue())
+            self.assertNotIn("missing CLI", output.getvalue())
+
+    def test_agy_requires_help_flags_on_stderr(self):
+        for flag in ('-p', '--model', '--output-format', '--dangerously-skip-permissions'):
+            help_text = '-p --model --output-format --dangerously-skip-permissions'.replace(flag, '')
+            with self.subTest(flag=flag), patch.dict(os.environ, {"FAKE_HELP": help_text}):
+                with self.assertRaisesRegex(ValueError, "required headless/full-access flags"):
+                    panel.check_auth("agy", self.root, "gemini-4-neon-high")
+        with patch.dict(os.environ, {"FAKE_HELP": "-p --model --output-format --dangerously-skip-permissions"}):
+            self.assertEqual(panel.check_auth("agy", self.root, "gemini-4-neon-high")["status"], "ready")
+
+    def test_agy_reported_wrong_family_rejected(self):
+        with patch.dict(os.environ, {"FAKE_MODEL": "claude-opus-5"}):
+            code, manifest = self.invoke(extra=("--seats", "agy"))
+        self.assertEqual(code, 1)
+        self.assertIn("required family", manifest["seats"][0]["error"])
+
+    def test_agy_usage_diagnostics(self):
+        for stderr in ('opaque-credential service unavailable', b'opaque-credential service unavailable'):
+            with self.subTest(stderr=stderr), patch.object(panel, "execute", side_effect=subprocess.TimeoutExpired(['agy', 'usage'], 30, stderr=stderr)):
+                with self.assertRaisesRegex(ValueError, "agy usage preflight exited 124.*timeout") as caught:
+                    panel.check_auth("agy", self.root, "gemini-4-neon-high")
+                self.assertNotIn('opaque-credential', str(caught.exception))
+                self.assertNotIn('service unavailable', str(caught.exception))
+                self.assertIn('agy login', str(caught.exception))
+
+    def test_agy_empty_response_is_failure(self):
+        with patch.dict(os.environ, {"FAKE_SHAPE": "empty"}):
+            code, manifest = self.invoke(extra=("--seats", "agy"))
+        self.assertEqual(code, 1)
+        self.assertFalse(manifest["complete"])
 
     def test_timeout_kills_descendants(self):
         marker = self.root / "orphan-marker"
@@ -299,6 +387,62 @@ class RunnerTests(unittest.TestCase):
                 os.kill(detached_pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+    def test_agy_identity_has_same_result_in_both_runners(self):
+        script = Path(panel.__file__).resolve().parents[2] / 'implementation-plan/scripts/panel.py'
+        spec = importlib.util.spec_from_file_location('implementation_panel', script)
+        implementation = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(implementation)
+        omitted = object()
+        for index, identity in enumerate((omitted, None, 42, [], '', 'claude-opus-5',
+                                          'gemini-4-neon-low', 'gemini-4-neon-high',
+                                          'GEMINI-4-NEON-HIGH', 'gemini-4-neon-high!')):
+            with self.subTest(identity=identity):
+                envelope = {'status': 'SUCCESS', 'response': json.dumps(
+                    {'findings': [], 'coverage_gaps': [], 'request_id': 'packet'})}
+                if identity is not omitted:
+                    envelope['model'] = identity
+                output = (0, json.dumps(envelope), 'opaque-credential')
+                review_out = self.root / f'review-{index}'
+                plan_out = self.root / f'plan-{index}'
+                review_out.mkdir()
+                plan_out.mkdir()
+                with patch.object(panel, 'check_auth', return_value={}), patch.object(panel, 'execute', return_value=output):
+                    review = panel.review('agy', 'gemini-4-neon-high', 'packet', review_out,
+                                          30, 'run', 'packet', self.root)
+                with patch.object(implementation, 'preflight', return_value='agy'), patch.object(implementation, 'execute', return_value=output):
+                    plan = implementation.run_seat('agy', 'gemini-4-neon-high', 'packet',
+                                                   plan_out, 30, self.root)
+                expected = 'complete' if identity is omitted or identity in ('gemini-4-neon-high', 'GEMINI-4-NEON-HIGH') else 'failed'
+                self.assertEqual(review['status'], expected)
+                self.assertEqual(plan['status'], expected)
+                self.assertEqual(review.get('error'), plan.get('error'))
+                for record in (review, plan):
+                    self.assertEqual('model_identity_note' in record,
+                                     identity is omitted or expected == 'failed')
+                self.assertIn('opaque-credential', (review_out / 'agy/stderr.txt').read_text())
+                self.assertIn('opaque-credential', (plan_out / 'agy/stderr.txt').read_text())
+
+    def test_agy_preflight_stage_failures_and_exact_flags(self):
+        required = '-p --model --output-format --dangerously-skip-permissions'
+        for stage in range(3):
+            for failure in ((7, '', 'opaque-credential'), (124, '', 'opaque-credential'),
+                            subprocess.TimeoutExpired('agy', 30, stderr=b'opaque-credential')):
+                values = [(0, '', ''), (0, required, ''), (0, 'gemini-4-neon-high', '')][:stage]
+                values.append(failure)
+                with self.subTest(stage=stage, failure=failure), patch.object(panel, "execute", side_effect=values):
+                    with self.assertRaises(ValueError) as caught:
+                        panel.check_auth("agy", self.root, "gemini-4-neon-high")
+                    message = str(caught.exception)
+                    self.assertIn(('agy usage', 'agy --help', 'agy models')[stage], message)
+                    self.assertNotIn('unavailable', message)
+                    self.assertNotIn('opaque-credential', message)
+        for flag in required.split():
+            help_text = required.replace(flag, flag + '-interactive')
+            with self.subTest(flag=flag), patch.object(panel, "execute", side_effect=[(0, "", ""), (0, help_text, "")]):
+                with self.assertRaisesRegex(ValueError, 'required headless/full-access flags'):
+                    panel.check_auth("agy", self.root, "gemini-4-neon-high")
 
 
 if __name__ == "__main__":

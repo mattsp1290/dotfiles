@@ -1,7 +1,7 @@
 ---
 name: review-gauntlet
 description: >-
-  Harden a branch with an Opus-sized review panel, Opus/Sol/Grok subscription
+  Harden a branch with an Opus-sized review panel, Opus/Sol/agy subscription
   CLIs, verified fixes, and two commit/push checkpoints. Use for review gauntlet
   or explicit multi-model branch hardening, from any calling agent.
 ---
@@ -11,8 +11,8 @@ description: >-
 Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
 
 The calling agent is the lead. An **Opus planning agent** first sizes the panel;
-reviewers then use **Opus via `claude`**, **Sol via `codex`**, and **Grok via
-`grok`**, through the user's subscriptions. A native subagent or API
+reviewers then use **Opus via `claude`**, **Sol via `codex`**, and **Gemini 4 Neon via
+`agy`**, through the user's subscriptions. A native subagent or API
 client cannot normally substitute for a selected CLI seat; exhausted usage
 limits permit the native-subagent fallback below. The lead reproduces findings,
 judges them, fixes root causes, and verifies the result.
@@ -46,22 +46,28 @@ log users in. Check subscription logins with:
 python3 ~/.agents/skills/review-gauntlet/scripts/review_panel.py doctor --seats opus
 ```
 
-Defaults: Opus, `gpt-6.2-sol`, and `grok-4.7` with `--reasoning-effort high`.
+Defaults: Opus, `gpt-6.2-sol`, and `gemini-4-neon-high` (Gemini 4 Neon, High effort).
 If a slug becomes unavailable,
 inspect the CLI's model catalog and explicitly choose an available model of the
 same family with the runner's model flags. Never silently use Auto or another
 family. Record requested models and returned model metadata where available;
 a requested slug alone does not prove the actual serving model.
 
-For local Grok setup use `grok login`. The runner verifies
-access-token login with `grok whoami --format json`. It follows the official
-[headless mode reference](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md).
-Native JSON uses `text`, `stopReason`, and `modelUsage`. Only
-`stopReason: end_turn` is complete.
+Google/Gemini routing overrides, including ADC and enterprise switches, are
+removed only for agy children; Opus and Sol retain Google credentials for tools
+and MCP servers.
+
+Both runners share the agy contract in `../_shared/agy_seat.py`. Failure diagnostics
+record the command and exit status or timeout without raw CLI stderr in doctor/preflight or manifest error strings. Captured CLI stderr is saved as `stderr.txt` in each private seat directory, including quota/reset evidence for usage-limit fallback.
+For local agy setup use `agy login`. The runner checks `agy usage`, required help flags, and validates
+the requested Gemini 4 Neon slug against `agy models`. Override with
+`--agy-model <slug>`; never run Opus/Sonnet through agy as an Opus substitute.
+Only `status: SUCCESS` with a nonempty `response` and no `error` completes the
+seat. When agy omits model identity, metadata records it as unavailable; any reported identity must match the requested Neon model.
 
 ## Exhausted usage limits
 
-If Claude, Codex, or Grok explicitly reports an exhausted usage allowance,
+If Claude, Codex, or agy explicitly reports an exhausted usage allowance,
 the lead must replace that CLI call with a fresh native subagent of the calling
 agent. This also applies to the Opus planning call. Preserve the quota/reset
 message and skip retries that cannot succeed until the allowance resets.
@@ -76,7 +82,7 @@ replaced seat, keeping the planned reviewer count within the three-reviewer
 cap. Replacements occupy existing seats; they never add reviewers. Record the
 original seat,
 exhaustion evidence, actual replacement model, and replacement report path.
-Never label the replacement as Opus, Sol, or Grok unless it actually is.
+Never label the replacement as Opus, Sol, or agy unless it actually is.
 
 The lead performs this fallback outside the CLI runner. Preserve failed CLI
 manifests unchanged; a valid replacement report fulfills that seat in the lead's
@@ -157,7 +163,7 @@ Use the seats selected by Opus (comma-separated; this example shows all three):
 ```sh
 python3 ~/.agents/skills/review-gauntlet/scripts/review_panel.py run \
   --packet /absolute/path/packet.md --out /absolute/path/pass-1 \
-  --seats opus,sol,grok
+  --seats opus,sol,agy
 ```
 
 The runner fans out the requested CLIs and saves raw outputs, parsed reports,
@@ -180,15 +186,16 @@ handles SIGINT/SIGTERM by killing child process groups and saving failed-seat
 results; SIGKILL cannot be handled. Per-seat timeouts also kill descendants.
 Termination covers the CLI's process group; a descendant that deliberately
 detaches may survive, but cannot hold the runner's output drain open indefinitely.
-Allow the host process more time than `--timeout` plus the 30-second auth check.
-Grok receives the brief through `--prompt-file` and uses
-`--permission-mode bypassPermissions --sandbox disabled`. Claude uses
+Allow the host process more time than `--timeout` plus preflight (up to about
+90 seconds for agy: usage, help, and models), output drain, and repository verification.
+agy ignores stdin, so an attached `-p=<instruction>` prompt directs it to read
+`request.txt`; the packet stays out of argv. It uses `--dangerously-skip-permissions`. Claude uses
 `--dangerously-skip-permissions`; Codex uses
 `--dangerously-bypass-approvals-and-sandbox` (alias `--yolo`). The runner preserves
 normal tool and configuration discovery. It records `repository-before.json`
 and `repository-verification.json`, comparing branch, HEAD, index, and tracked
 and nonignored untracked contents while excluding only its report directory.
-Grok may persist session transcripts in its own local store.
+agy keeps its own local conversation store.
 
 ## Prove, fix, and checkpoint
 

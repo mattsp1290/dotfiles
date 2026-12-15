@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Subscription-only CLI planning and independent packet review. Python 3.10+."""
 
+import sys
+sys.dont_write_bytecode = True
+
 import argparse
 import concurrent.futures
 import hashlib
@@ -10,21 +13,23 @@ from pathlib import Path
 import re
 import signal
 import subprocess
-import sys
 import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
+from agy_seat import (agy_env, agy_preflight, agy_argv, parse_agy_response,
+                      verify_agy_model, NEON_MODEL, MODEL_IDENTITY_NOTE,
+                      LOGIN_COMMANDS, missing_cli_error, preflight_error, validate_repository_directory)
 from repository_state import repository_root, snapshot, verify, write_json
 
 
-SEATS = ("opus", "sol", "grok")
-DEFAULT_MODELS = {"opus": "opus", "sol": "gpt-6.2-sol", "grok": "grok-4.7"}
+SEATS = ("opus", "sol", "agy")
+DEFAULT_MODELS = {"opus": "opus", "sol": "gpt-6.2-sol", "agy": "gemini-4-neon-high"}
 CHILDREN = set()
 CHILD_LOCK = threading.RLock()
 CANCELLED = threading.Event()
 PLAN_CONTRACT = """You are the Opus review planner. Size two review passes for
 the supplied branch: correctness and maintainability. Choose 1-3 distinct seats
-per pass from opus, sol, grok. Each seat uses its own subscription CLI.
+per pass from opus, sol, agy. Each seat uses its own subscription CLI.
 Three reviewers per pass is a hard cap during escalation too.
 Retries and native-subagent replacements occupy existing seats, not extra seats.
 Review units reuse the panel; do not recommend auxiliary reviewers beyond it. Select
@@ -46,7 +51,7 @@ insufficient after investigation, choose conservatively and explain it.
 """
 
 
-def subscription_env():
+def subscription_env(seat=None):
     env = os.environ.copy()
     # Preserve HOME/CODEX_HOME and login stores. Remove only child overrides.
     for key in (
@@ -56,11 +61,10 @@ def subscription_env():
         "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDECODE",
         "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_THREAD_ID",
         "CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_API_ENDPOINT",
-        "GROK_API_KEY", "GROK_AUTH_TOKEN", "GROK_API_ENDPOINT", "GROK_BASE_URL",
         "XAI_API_KEY", "XAI_BASE_URL", "XAI_API_BASE_URL",
     ):
         env.pop(key, None)
-    return env
+    return agy_env(env) if seat == "agy" else env
 
 
 def kill_group(pid):
@@ -77,12 +81,12 @@ def cancel_children(signum, frame):
             kill_group(pid)
 
 
-def execute(command, cwd, timeout, stdin=None):
+def execute(command, cwd, timeout, stdin=None, seat=None):
     """Kill descendants too: a timed-out CLI must not keep spending tokens."""
     with CHILD_LOCK:
         if CANCELLED.is_set():
             raise InterruptedError("runner cancelled")
-        proc = subprocess.Popen(command, cwd=cwd, env=subscription_env(), text=True, encoding="utf-8",
+        proc = subprocess.Popen(command, cwd=cwd, env=subscription_env(seat), text=True, encoding="utf-8",
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
         CHILDREN.add(proc.pid)
@@ -110,13 +114,22 @@ def execute(command, cwd, timeout, stdin=None):
     return proc.returncode, stdout, stderr
 
 
-def check_auth(seat, repo):
+def check_auth(seat, repo, model):
     commands = {"opus": ["claude", "auth", "status"],
-                "sol": ["codex", "login", "status"],
-                "grok": ["grok", "whoami", "--format", "json"]}
-    login = {"opus": "claude auth login", "sol": "codex login",
-             "grok": "grok login"}
-    code, stdout, stderr = execute(commands[seat], repo, 30)
+                "sol": ["codex", "login", "status"]}
+    login = LOGIN_COMMANDS
+    if seat == "agy":
+        agy_preflight(lambda argv: execute(argv, repo, 30, seat=seat), model, repo)
+        return {"seat": seat, "auth": "subscription", "status": "ready"}
+    validate_repository_directory(repo)
+    try:
+        code, stdout, stderr = execute(commands[seat], repo, 30, seat=seat)
+    except FileNotFoundError:
+        raise ValueError(missing_cli_error(seat, commands[seat][0], login[seat])) from None
+    except subprocess.TimeoutExpired:
+        raise ValueError(preflight_error(seat, " ".join(commands[seat]), 124)) from None
+    if code:
+        raise ValueError(preflight_error(seat, " ".join(commands[seat]), code))
     result = stdout + stderr
     if seat == "opus":
         auth = json.loads(stdout)
@@ -125,12 +138,7 @@ def check_auth(seat, repo):
         ok = auth.get("loggedIn") is True and auth.get("authMethod") == "claude.ai"
     elif seat == "sol":
         ok = "logged in using chatgpt" in result.lower()
-    else:
-        auth = json.loads(stdout)
-        if not isinstance(auth, dict):
-            raise ValueError("grok: invalid authentication response")
-        ok = auth.get("isAuthenticated") is True and auth.get("hasAccessToken") is True
-    if code or not ok:
+    if not ok:
         raise ValueError(f"{seat}: subscription login required; run `{login[seat]}`")
     return {"seat": seat, "auth": "subscription", "status": "ready"}
 
@@ -138,7 +146,7 @@ def check_auth(seat, repo):
 def validate_model(seat, model):
     patterns = {"opus": r"(?:opus|claude-opus-[a-z0-9.-]+)",
                 "sol": r"gpt-[0-9.]+-sol(?:-[a-z0-9-]+)?",
-                "grok": r"grok-[0-9.]+(?:-[a-z0-9-]+)?"}
+                "agy": NEON_MODEL}
     if not re.fullmatch(patterns[seat], model):
         raise ValueError(f"{seat}: {model!r} is not an explicit model of the required family")
 
@@ -152,9 +160,7 @@ def command_for(seat, model, work):
                 "--model", model, "--ephemeral", "-c", 'forced_login_method="chatgpt"',
                 "-c", 'model_reasoning_effort="high"',
                 "--output-last-message", str(work / "answer.txt"), "-"]
-    return ["grok", "--prompt-file", str(work / "request.txt"), "--output-format", "json",
-            "--model", model, "--reasoning-effort", "high",
-            "--permission-mode", "bypassPermissions", "--sandbox", "disabled"]
+    return agy_argv("agy", model, work / "request.txt")
 
 
 def decode_json(text):
@@ -212,16 +218,19 @@ def validate_report(report, kind):
 
 def review(seat, model, request, out, timeout, kind, request_id, repo):
     work = out / seat
-    work.mkdir()
+    work.mkdir(mode=0o700)
     (work / "request.txt").write_text(request, encoding="utf-8")
     result = {"seat": seat, "requested_model": model, "status": "failed"}
+    if seat == "agy":
+        result["reported_model"] = None
+        result["model_identity_note"] = MODEL_IDENTITY_NOTE
     try:
-        result.update(check_auth(seat, repo))
+        result.update(check_auth(seat, repo, model))
         result["status"] = "failed"
         command = command_for(seat, model, work)
         result["command"] = command
         code, stdout, stderr = execute(command, repo, timeout,
-                                       request if seat != "grok" else None)
+                                       request if seat != "agy" else None, seat=seat)
         (work / "stdout.txt").write_text(stdout, encoding="utf-8")
         (work / "stderr.txt").write_text(stderr, encoding="utf-8")
         result["exit_code"] = code
@@ -231,17 +240,20 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
             answer = (work / "answer.txt").read_text(encoding="utf-8")
         else:
             envelope = json.loads(stdout)
-            if not isinstance(envelope, dict):
-                raise ValueError("CLI envelope must be an object")
-            if seat == "grok":
-                if envelope.get("stopReason") != "end_turn" or envelope.get("type") == "error":
-                    raise ValueError("Grok returned an error or incomplete response")
-                answer = envelope["text"]
+            if seat == "agy":
+                answer, reported = parse_agy_response(envelope)
+                verify_agy_model(model, reported)
+                result["reported_model"] = reported
+                if reported is not None:
+                    result.pop("model_identity_note", None)
             else:
+                if not isinstance(envelope, dict):
+                    raise ValueError("CLI envelope must be an object")
                 if envelope.get("is_error") or envelope.get("type") != "result":
                     raise ValueError("CLI returned an error or non-result envelope")
                 answer = envelope["result"]
-            result["returned_model_metadata"] = envelope.get("modelUsage", envelope.get("model"))
+            result["returned_model_metadata"] = (result.get("reported_model") if seat == "agy" else
+                                                 envelope.get("modelUsage", envelope.get("model")))
         report = decode_json(answer)
         validate_report(report, kind)
         if report.get("request_id") != request_id:
@@ -252,15 +264,17 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         result["error"] = str(error)
         if isinstance(error, subprocess.TimeoutExpired):
-            (work / "stdout.txt").write_text(error.stdout or "", encoding="utf-8")
-            (work / "stderr.txt").write_text(error.stderr or "", encoding="utf-8")
+            for name, captured in (("stdout.txt", error.stdout), ("stderr.txt", error.stderr)):
+                if isinstance(captured, bytes):
+                    captured = captured.decode("utf-8", errors="replace")
+                (work / name).write_text(captured or "", encoding="utf-8")
     return result
 
 
 def parse_seats(value):
     seats = value.split(",")
     if not seats or any(s not in SEATS for s in seats) or len(set(seats)) != len(seats):
-        raise argparse.ArgumentTypeError("use distinct seats from opus,sol,grok")
+        raise argparse.ArgumentTypeError("use distinct seats from opus,sol,agy")
     return seats
 
 
@@ -285,7 +299,7 @@ def main(argv=None):
             results = []
             for seat in seats:
                 try:
-                    results.append(check_auth(seat, args.repo))
+                    results.append(check_auth(seat, args.repo, getattr(args, f"{seat}_model")))
                 except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                     results.append({"seat": seat, "status": "failed", "error": str(error)})
             complete = all(r["status"] == "ready" for r in results)
