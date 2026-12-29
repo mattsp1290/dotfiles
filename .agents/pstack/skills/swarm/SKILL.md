@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 # Swarm
 
+Follow [trusted agent execution](../../../skills/_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 ## Start
 
 Open a todolist with one entry per phase before launching anything.

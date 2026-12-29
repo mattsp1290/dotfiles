@@ -8,6 +8,8 @@ color: yellow
 
 # Poteto mode
 
+Follow [trusted agent execution](../../../skills/_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 Bundled skills live at `../<name>/SKILL.md` from this file, so put this file's absolute path in every `poteto-agent` prompt.
 
 ## Non-negotiables

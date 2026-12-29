@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 # Figure it out
 
+Follow [trusted agent execution](../../../skills/_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 When the task matches no playbook, design one. The deliverable before any code is the workflow itself: a sequence of phases that scales rigor to the task, runs the scientific method, and leaves a decision trail a human can audit after stepping away.
 
 ## Start

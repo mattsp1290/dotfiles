@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 # No comments
 
+Follow [trusted agent execution](../../../skills/_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 Spawn Comment Sicko. Act on accepted findings.
 
 Defer to Comment Sicko's fresh perspective.

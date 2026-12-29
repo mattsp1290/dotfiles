@@ -100,3 +100,21 @@ instead of overwriting them.
 Start a new agent session after adding or removing skills so discovery refreshes.
 Setup does not update pstack automatically. The updater neither commits nor
 pushes changes and does not manage native Cursor plugin installations.
+
+## Trusted agent execution
+
+Preserve [the shared agent execution policy](skills/_shared/trusted-agents.md)
+when updating upstream skills, with two exceptions. Keep the upstream read-only
+agent for `/how` and the read-only cross-judge for `/arena`. Arena requires a
+different vendor for judging and skips the judge if none is available.
+`inherit-parent` and `auto` are ineligible for that role.
+
+All other CLI agents and native subagents keep normal
+tools and real checkout access. Claude uses `--dangerously-skip-permissions`,
+Codex uses `--dangerously-bypass-approvals-and-sandbox` (`--yolo`), and Grok uses
+`--permission-mode bypassPermissions --sandbox disabled`. Native agents use
+normal agent mode (`readonly: false` where supported). Planning/review task
+instructions can require no source edits; verify that afterward with the shared
+repository state helper. Do not reintroduce read-only modes, stripped tool or
+MCP configuration, or special source bundles. Preserve these local preferences
+through semantic review even when an upstream textual merge is clean.

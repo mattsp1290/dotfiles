@@ -6,6 +6,8 @@ disable-model-invocation: true
 
 # Show me your work
 
+Follow [trusted agent execution](../../../skills/_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
+
 Keep one canonical log.
 
 ## The format
