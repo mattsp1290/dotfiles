@@ -58,4 +58,6 @@ Record findings and dispositions under `research/refinement/`. Verify claims in 
 - All three seats completed proposals and refinements through their CLIs or documented native-subagent replacements; material findings have evidence-backed dispositions. Distinguish proposed verification from experiments actually run.
 - A Ready overview has valid user-confirmed `application_context`, no blockers, and concrete integration gates. Otherwise use `Status: Blocked` with exact recovery actions. Preserve the application-context digest contract for `$plan-pr-loop`.
 
+For both Ready and Blocked plans, show the full absolute path to the plan directory on its own line in inline code immediately after the overview link.
+
 Use [references/summary-style.md](references/summary-style.md) to report the chosen design, why it won, useful adopted ideas, review coverage, blockers, and first implementation action. Do not claim implementation occurred.

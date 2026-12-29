@@ -1,6 +1,8 @@
 # Delivery summary
 
-Lead with `Plan ready` or `Plan blocked` and link `00-overview.md`. Briefly explain:
+Lead with `Plan ready` or `Plan blocked` and link `00-overview.md`. On the next line, print the resolved absolute path of the directory containing `00-overview.md` in inline code, including the trailing slash. Expand `~` and use the actual checkout and plan name so the user can copy the path directly.
+
+Briefly explain the following items.
 
 - the selected approach and concrete reason it won;
 - other approaches, any convergence, and useful ideas incorporated;
