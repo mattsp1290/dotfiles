@@ -25,22 +25,22 @@ valid. Do not invent work or create empty commits.
 ## Establish scope and readiness
 
 Read applicable repository instructions and issue-tracking rules. Resolve the
-repository root, starting branch, HEAD, origin, and base branch. Prefer the
+repository root, starting branch and HEAD. Set `BASE_REMOTE` and `HEAD_REMOTE`
+to `origin` by default. For GitHub PRs across forks, set them to the base
+and head repository remotes respectively. For the base branch, prefer the
 user's explicit base, then repository configuration (including `.ralph`), then
-origin's default branch. Require a non-default branch, clean index/worktree,
+the default branch of `BASE_REMOTE`. Require a non-default branch, clean index/worktree,
 and a nonempty `BASE...HEAD` diff. Never switch branches, rebase, reset, or
 force-push during the gauntlet.
 
 For GitHub remotes (including Enterprise), identify the host, base and head
-repositories and branches now. For forks, use the base remote for base
-selection, fetch and merge-base pinning, and the head remote in place of
-origin for push access, pushes and remote SHA checks throughout. Target the
+repositories and branches. Target the
 base repository with `gh pr -R HOST/OWNER/REPO` and use `gh api --hostname HOST`
 for all REST and GraphQL calls. Skip PR steps for non-GitHub repositories.
 
-Check push access before spending review tokens: use the installed preflight
-skill if available, otherwise verify origin, authentication, and push permission
-with the host's read-only access checks. Fetch origin and pin the merge-base
+Check push access to `HEAD_REMOTE` before spending review tokens: use the installed preflight
+skill if it targets that remote, otherwise verify `HEAD_REMOTE`, authentication, and push permission
+with the host's read-only access checks. Fetch `BASE_REMOTE` and pin the merge-base
 SHA. Record intent from the user request, commits, and PR description. Record
 the actual repository quality gates before running them.
 
@@ -261,9 +261,9 @@ For each pass:
    resulting SHA as CHECKPOINT_SHA, otherwise use the verified existing HEAD as
    CHECKPOINT_SHA and record "no changes."
 6. Push to an explicit destination:
-   `git push -u origin CHECKPOINT_SHA:refs/heads/BRANCH` (substitute and quote
+   `git push -u HEAD_REMOTE CHECKPOINT_SHA:refs/heads/BRANCH` (substitute and quote
    the captured SHA and actual ref).
-   Check exit status, then use `git ls-remote origin refs/heads/BRANCH` to confirm
+   Check exit status, then use `git ls-remote HEAD_REMOTE refs/heads/BRANCH` to confirm
    remote SHA equals that same CHECKPOINT_SHA. Recheck the current branch and
    local HEAD against the captured values; stop on concurrent changes. A rejected or unverifiable push stops
    advancement. Do not retry with force or repair remote history.
