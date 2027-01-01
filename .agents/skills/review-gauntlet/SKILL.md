@@ -31,6 +31,13 @@ origin's default branch. Require a non-default branch, clean index/worktree,
 and a nonempty `BASE...HEAD` diff. Never switch branches, rebase, reset, or
 force-push during the gauntlet.
 
+For GitHub remotes (including Enterprise), identify the host, base and head
+repositories and branches now. For forks, use the base remote for base
+selection, fetch and merge-base pinning, and the head remote in place of
+origin for push access, pushes and remote SHA checks throughout. Target the
+base repository with `gh pr -R HOST/OWNER/REPO` and use `gh api --hostname HOST`
+for all REST and GraphQL calls. Skip PR steps for non-GitHub repositories.
+
 Check push access before spending review tokens: use the installed preflight
 skill if available, otherwise verify origin, authentication, and push permission
 with the host's read-only access checks. Fetch origin and pin the merge-base
@@ -92,12 +99,10 @@ the lead's self-review cannot fulfill the seat.
 
 ## Track reviews on GitHub
 
-For a GitHub remote (including Enterprise), identify the target host, base
-repository and head repository explicitly. Skip all PR steps for non-GitHub
-repositories. Before review, push the captured branch HEAD with the same
-checks as checkpoint step 6. Find an open PR matching both repositories,
+Before review, push the captured branch HEAD with the same checks as
+checkpoint step 6. Find an open PR matching both repositories,
 branch and base. Reuse it or, on confirmed absence, open one with
-`gh pr create --base BASE --head HEAD_REF --fill` targeting that repository.
+`gh pr create --base BASE --head HEAD_REF --fill` (use `OWNER:BRANCH` for forks).
 Record its URL in the packet and ledger. Verify the open PR and its head SHA
 against the reviewed commit before each pass and before posting findings.
 Stop on ambiguity, access failure or mismatch.
@@ -215,13 +220,16 @@ After each complete panel and repository check, before merging findings or
 fixing anything, the lead posts **one comment per finding per seat**, including
 duplicates and findings later rejected. Prefix each with pass, seat, model
 (actual replacement if substituted, mark unverified requests) and severity.
+Before posting, save a unique marker per finding (run, pass, unit, seat,
+index) in the ledger. Include it in the comment and reply. Pass text as
+data via JSON `--input` (integer line) or `--body-file`, never as shell code.
 Summarize the problem, evidence and remedy without secrets or mentions.
 Use `gh api` POST to `repos/OWNER/REPO/pulls/N/comments` with body, reviewed
 commit_id, path, line and side (RIGHT for new, LEFT for old diff lines).
 For findings without a valid diff anchor, use a top-level `gh pr comment`
 with path and location. Record each comment ID and URL against its finding.
-On retries reconcile existing posts and replies against the ledger and PR
-before writing again. A failed write cannot count as a posted comment.
+On retry, reuse the ledger and reconcile by marker before writing again.
+Stop before fixes if any post is missing, ambiguous or unverified.
 
 ## Prove, fix, and checkpoint
 
@@ -259,15 +267,16 @@ For each pass:
    remote SHA equals that same CHECKPOINT_SHA. Recheck the current branch and
    local HEAD against the captured values; stop on concurrent changes. A rejected or unverifiable push stops
    advancement. Do not retry with force or repair remote history.
-7. On GitHub, after verifying the push, reply to **every** recorded comment
-   individually with `fixed` and the pushed fix SHA, `won’t fix` and the reason,
+7. On GitHub, after verifying the push, reply individually to **every**
+   recorded comment still lacking a verified reply. Use `fixed` and the pushed
+   fix SHA, `won’t fix` and the reason,
    or `deferred` and an issue link. POST inline replies to
    `repos/OWNER/REPO/pulls/N/comments/COMMENT_ID/replies` with a body.
    For top-level comments post a new PR comment linking the original.
    Resolve only fixed threads via GraphQL `resolveReviewThread` using the
    thread node ID where permitted. Record resolution limitations. Read back
-   all pages of comments and replies, match every finding to its post and
-   reply, and save reply URLs in the ledger. Stop the pass as incomplete
+   all pages of comments and replies, match every finding so far to its
+   post and reply, and save reply URLs in the ledger. Stop the pass as incomplete
    if any post or reply is missing or unverifiable.
 
 After the correctness checkpoint succeeds, create a **fresh packet** for the
