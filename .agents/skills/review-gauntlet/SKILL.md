@@ -25,15 +25,22 @@ valid. Do not invent work or create empty commits.
 ## Establish scope and readiness
 
 Read applicable repository instructions and issue-tracking rules. Resolve the
-repository root, starting branch, HEAD, origin, and base branch. Prefer the
+repository root, starting branch and HEAD. Set `BASE_REMOTE` and `HEAD_REMOTE`
+to `origin` by default. For GitHub PRs across forks, set them to the base
+and head repository remotes respectively. For the base branch, prefer the
 user's explicit base, then repository configuration (including `.ralph`), then
-origin's default branch. Require a non-default branch, clean index/worktree,
+the default branch of `BASE_REMOTE`. Require a non-default branch, clean index/worktree,
 and a nonempty `BASE...HEAD` diff. Never switch branches, rebase, reset, or
 force-push during the gauntlet.
 
-Check push access before spending review tokens: use the installed preflight
-skill if available, otherwise verify origin, authentication, and push permission
-with the host's read-only access checks. Fetch origin and pin the merge-base
+For GitHub remotes (including Enterprise), identify the host, base and head
+repositories and branches. Target the
+base repository with `gh pr -R HOST/OWNER/REPO` and use `gh api --hostname HOST`
+for all REST and GraphQL calls. Skip PR steps for non-GitHub repositories.
+
+Check push access to `HEAD_REMOTE` before spending review tokens: use the installed preflight
+skill if it targets that remote, otherwise verify `HEAD_REMOTE`, authentication, and push permission
+with the host's read-only access checks. Fetch `BASE_REMOTE` and pin the merge-base
 SHA. Record intent from the user request, commits, and PR description. Record
 the actual repository quality gates before running them.
 
@@ -89,6 +96,16 @@ manifests unchanged; a valid replacement report fulfills that seat in the lead's
 completion ledger. Run other CLI seats normally with `--seats`. If native
 subagents are unavailable or the replacement fails, stop with the gap explicit;
 the lead's self-review cannot fulfill the seat.
+
+## Track reviews on GitHub
+
+Before review, push the captured branch HEAD with the same checks as
+checkpoint step 6. Find an open PR matching both repositories,
+branch and base. Reuse it or, on confirmed absence, open one with
+`gh pr create --base BASE --head HEAD_REF --fill` (use `OWNER:BRANCH` for forks).
+Record its URL in the packet and ledger. Verify the open PR and its head SHA
+against the reviewed commit before each pass and before posting findings.
+Stop on ambiguity, access failure or mismatch.
 
 ## Ask Opus to size the reviews
 
@@ -197,6 +214,23 @@ and `repository-verification.json`, comparing branch, HEAD, index, and tracked
 and nonignored untracked contents while excluding only its report directory.
 agy keeps its own local conversation store.
 
+### Publish findings on GitHub
+
+After each complete panel and repository check, before merging findings or
+fixing anything, the lead posts **one comment per finding per seat**, including
+duplicates and findings later rejected. Prefix each with pass, seat, model
+(actual replacement if substituted, mark unverified requests) and severity.
+Before posting, save a unique marker per finding (run, pass, unit, seat,
+index) in the ledger. Include it in the comment and reply. Pass text as
+data via JSON `--input` (integer line) or `--body-file`, never as shell code.
+Summarize the problem, evidence and remedy without secrets or mentions.
+Use `gh api` POST to `repos/OWNER/REPO/pulls/N/comments` with body, reviewed
+commit_id, path, line and side (RIGHT for new, LEFT for old diff lines).
+For findings without a valid diff anchor, use a top-level `gh pr comment`
+with path and location. Record each comment ID and URL against its finding.
+On retry, reuse the ledger and reconcile by marker before writing again.
+Stop before fixes if any post is missing, ambiguous or unverified.
+
 ## Prove, fix, and checkpoint
 
 For each pass:
@@ -227,12 +261,23 @@ For each pass:
    resulting SHA as CHECKPOINT_SHA, otherwise use the verified existing HEAD as
    CHECKPOINT_SHA and record "no changes."
 6. Push to an explicit destination:
-   `git push -u origin CHECKPOINT_SHA:refs/heads/BRANCH` (substitute and quote
+   `git push -u HEAD_REMOTE CHECKPOINT_SHA:refs/heads/BRANCH` (substitute and quote
    the captured SHA and actual ref).
-   Check exit status, then use `git ls-remote origin refs/heads/BRANCH` to confirm
+   Check exit status, then use `git ls-remote HEAD_REMOTE refs/heads/BRANCH` to confirm
    remote SHA equals that same CHECKPOINT_SHA. Recheck the current branch and
    local HEAD against the captured values; stop on concurrent changes. A rejected or unverifiable push stops
    advancement. Do not retry with force or repair remote history.
+7. On GitHub, after verifying the push, reply individually to **every**
+   recorded comment still lacking a verified reply. Use `fixed` and the pushed
+   fix SHA, `won’t fix` and the reason,
+   or `deferred` and an issue link. POST inline replies to
+   `repos/OWNER/REPO/pulls/N/comments/COMMENT_ID/replies` with a body.
+   For top-level comments post a new PR comment linking the original.
+   Resolve only fixed threads via GraphQL `resolveReviewThread` using the
+   thread node ID where permitted. Record resolution limitations. Read back
+   all pages of comments and replies, match every finding so far to its
+   post and reply, and save reply URLs in the ledger. Stop the pass as incomplete
+   if any post or reply is missing or unverifiable.
 
 After the correctness checkpoint succeeds, create a **fresh packet** for the
 maintainability pass from the revised branch using the same pinned merge base.

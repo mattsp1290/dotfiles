@@ -16,6 +16,11 @@ A large file alone is not a finding. Show a concrete reader or change task
 made difficult, exact code path, and smallest simplification. Avoid speculative
 abstractions, style preferences, broad rewrites, and implementation-shaped tests.
 
+For a GitHub PR, the lead publishes each finding with your seat, model and
+severity and replies during fixes. Give a precise diff line where possible
+(new file numbering unless identifying a deletion, which you should flag in
+the evidence). Do not post comments or read other reviewers’ PR feedback.
+
 Return one JSON object, without a Markdown fence:
 
 ```json
