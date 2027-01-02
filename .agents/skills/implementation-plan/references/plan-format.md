@@ -75,6 +75,8 @@ Create middle files around cohesive implementation work. Prefer architectural bo
 
 ### Planned PRs
 
+Record the target repository’s integration branch beside the list. Substitute
+its actual name for `main` throughout the handoff if it differs.
 Use one row per coherent change in landing order, even for a single PR.
 Give each row a label (P1, P2, …), outcome, work-package links, dependencies,
 rough size and build/test commands. Keep requirements in the work packages.
