@@ -146,8 +146,13 @@ Before planning, if the same PR already passed the required tier and the only
 intervening operation was a documented conflict-free merge or rebase outside
 the gauntlet (including retargeting after a parent lands), run **one verifier
 check**. Re-pin the current scope, compare the old and new patches byte for
-byte with `cmp`, and confirm inherited contracts still hold. Run repository
-gates and verify applicable CI on the current target and head. Pending or
+byte with `cmp`, and confirm inherited contracts still hold. On mismatch,
+inspect the patch delta against the base changes. Accept only shifts in blob
+IDs, offsets or context explained by the base, with evidence that the same
+edits still apply at the intended locations without new interactions.
+Otherwise follow the review path below.
+
+Run repository gates and verify applicable CI on the current target and head. Pending or
 failed checks block completion. Reconcile prior comments and replies,
 including outdated threads, and recheck remote pins. Record both revisions
 and evidence. If all checks pass, reuse the review without new panel calls.
