@@ -174,6 +174,12 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             panel.validate_model("astra", "gpt-6.2-sol")
 
+    def test_astra_preflight_names_selected_seat(self):
+        for failure in [(1, "", ""), subprocess.TimeoutExpired("codex", 30)]:
+            with self.subTest(failure=failure), patch.object(panel, "execute", side_effect=[failure]):
+                with self.assertRaisesRegex(ValueError, "^astra: .*codex login"):
+                    panel.check_auth("astra", self.root, panel.DEFAULT_MODELS["astra"])
+
     def test_tier_passes(self):
         full = ["agy", "opus", "sol"]
         for tier, first, second in (("small-low-risk", ["opus"], []),

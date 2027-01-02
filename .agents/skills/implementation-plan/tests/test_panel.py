@@ -315,7 +315,8 @@ class PanelTests(unittest.TestCase):
                     self.assertEqual((out / seat).stat().st_mode & 0o777, 0o700)
 
     def test_missing_binary_names_login_for_each_seat(self):
-        for seat, login in panel.LOGIN_COMMANDS.items():
+        for seat in panel.SEATS:
+            login = panel.LOGIN_COMMANDS[seat]
             with self.subTest(seat=seat), patch.object(panel.shutil, 'which', return_value=None):
                 with self.assertRaisesRegex(ValueError, login):
                     panel.binary(seat)

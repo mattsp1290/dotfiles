@@ -31,13 +31,15 @@ CHILD_LOCK = threading.RLock()
 CANCELLED = threading.Event()
 PLAN_CONTRACT = """You are the Opus review planner. Select a tier for this PR.
 docs-only or small-low-risk: one combined review by astra for a Claude implementer,
-opus for Astra or Sol. If unsure or adding seats, promote to the full panel.
+opus for Astra or Sol. For unknown or unmapped implementers or extra seats,
+return tier medium or higher. Use the highest applicable risk even for short
+diffs: localized risk is small-but-risky, broad or high-impact risk is risky.
 small-but-risky or medium: one combined review by opus, sol, agy.
 large or risky: correctness then maintainability, both by opus, sol, agy.
 Honor any supplied minimum tier. Never substitute astra for sol.
 Retries and native-subagent replacements occupy existing seats, not extra seats.
 Review units reuse the panel; do not recommend auxiliary reviewers beyond it. Select
-the smallest adequate panel based on behavioral risk, boundaries, tests, and
+the tier based on behavioral risk, boundaries, tests, and
 scope, not line count alone. A planning call does not count as a review.
 Consider packet size and observed CLI latency; recommend bounded coherent
 review units in your rationale when useful. All selected seats must review
@@ -119,20 +121,20 @@ def execute(command, cwd, timeout, stdin=None, seat=None):
 
 def check_auth(seat, repo, model):
     commands = {"opus": ["claude", "auth", "status"],
-                "sol": ["codex", "login", "status"]}
-    auth_seat = "sol" if seat == "astra" else seat
+                "sol": ["codex", "login", "status"],
+                "astra": ["codex", "login", "status"]}
     if seat == "agy":
         agy_preflight(lambda argv: execute(argv, repo, 30, seat=seat), model, repo)
         return {"seat": seat, "auth": "subscription", "status": "ready"}
     validate_repository_directory(repo)
     try:
-        code, stdout, stderr = execute(commands[auth_seat], repo, 30, seat=seat)
+        code, stdout, stderr = execute(commands[seat], repo, 30, seat=seat)
     except FileNotFoundError:
-        raise ValueError(missing_cli_error(seat, commands[auth_seat][0], LOGIN_COMMANDS[auth_seat])) from None
+        raise ValueError(missing_cli_error(seat, commands[seat][0], LOGIN_COMMANDS[seat])) from None
     except subprocess.TimeoutExpired:
-        raise ValueError(preflight_error(auth_seat, " ".join(commands[auth_seat]), 124)) from None
+        raise ValueError(preflight_error(seat, " ".join(commands[seat]), 124)) from None
     if code:
-        raise ValueError(preflight_error(auth_seat, " ".join(commands[auth_seat]), code))
+        raise ValueError(preflight_error(seat, " ".join(commands[seat]), code))
     result = stdout + stderr
     if seat == "opus":
         auth = json.loads(stdout)
@@ -142,7 +144,7 @@ def check_auth(seat, repo, model):
     elif seat in ("sol", "astra"):
         ok = "logged in using chatgpt" in result.lower()
     if not ok:
-        raise ValueError(f"{seat}: subscription login required; run `{LOGIN_COMMANDS[auth_seat]}`")
+        raise ValueError(f"{seat}: subscription login required; run `{LOGIN_COMMANDS[seat]}`")
     return {"seat": seat, "auth": "subscription", "status": "ready"}
 
 

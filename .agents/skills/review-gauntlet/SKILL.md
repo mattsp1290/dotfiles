@@ -28,13 +28,13 @@ A localized risk fits small-but-risky. Broad or high-impact risk warrants risky.
 
 For solo review, Claude implementers (including Opus, Fable and Sonnet) get
 Astra via `codex`. Astra and Sol implementers get Opus via `claude`. Determine
-who implemented the change independently of who invokes review. If unclear,
-use the full panel. Astra belongs to Sol's family and never fills Sol's seat.
+who implemented the change independently of who invokes review. For unclear or
+unmapped implementers, promote to at least medium. Astra belongs to Sol's family and never fills Sol's seat.
 A combined pass covers both rubrics in the same packet and checkpoint.
 
 With an explicit tier, use the table directly. Otherwise run Opus sizing below.
 Planning or new evidence can promote a tier, never reduce its seats or passes.
-To expand a solo review, promote to the standard panel before launch.
+For extra seats, promote a solo tier to at least medium.
 Only the subscription CLIs or the documented exhaustion fallback can fill seats.
 
 ## Establish scope and readiness
@@ -151,11 +151,10 @@ selected seat the same packet for each unit, record each unit's packet hash and
 reports, and cover all changed paths plus cross-unit interactions before the
 pass's checkpoint. Do not silently omit source or give one family less context.
 
-Follow the plan unless new evidence meets an escalation trigger. Expand the
-panel only up to three reviewers when risk grows or verification reveals a
-blind spot; record why. At three, investigate with the existing panel instead
-of adding reviewers. Do not
-expand merely to obtain consensus or shrink after a reviewer finds a defect.
+If new evidence raises risk after launch, record why and start the promoted
+tier’s passes with a fresh packet and full panel. Preserve prior findings and
+reply obligations. A solo report cannot fill a panel seat. Never expand for
+consensus or shrink after a reviewer finds a defect.
 If planning fails, use the native-subagent fallback for explicit usage
 exhaustion; otherwise retry once, then stop with the saved failure. Do not
 skip required planning or replace the planner with the lead.
