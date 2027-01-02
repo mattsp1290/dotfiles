@@ -1,4 +1,4 @@
 interface:
   display_name: "Review Gauntlet"
-  short_description: "Opus-sized subscription reviews and verified fixes"
-  default_prompt: "Use $review-gauntlet to size the review panel with Opus, harden this branch through subscription CLI reviews, and verify both commit/push checkpoints."
+  short_description: "Tiered subscription reviews and verified fixes"
+  default_prompt: "Use $review-gauntlet to choose the review tier, harden this branch through subscription CLI reviews, and verify each commit/push checkpoint."

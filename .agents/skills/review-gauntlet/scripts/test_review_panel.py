@@ -58,7 +58,7 @@ if seat == "agy":
 else:
     request = sys.stdin.read()
 if "You are the Opus review planner" in request:
-    report = {"correctness":["sol"], "maintainability":["agy"], "rationale":"Local change", "escalation_triggers":[]}
+    report = {"tier":"docs-only", "correctness":["astra"], "maintainability":[], "rationale":"Local change", "escalation_triggers":[]}
 else:
     report = {"findings":[], "coverage_gaps":["Missing callers"] if os.getenv("FAKE_GAP") == seat else []}
 answer = "invalid JSON" if os.getenv("FAKE_INVALID") == seat else json.dumps(report)
@@ -160,7 +160,36 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(manifest["selected_seats"], ["opus"])
         report = json.loads((self.root / "output/opus/review.json").read_text())
-        self.assertEqual(report["correctness"], ["sol"])
+        self.assertEqual(report["correctness"], ["astra"])
+
+    def test_astra_runs_alone_through_codex(self):
+        code, manifest = self.invoke(extra=("--seats", "astra"))
+        self.assertEqual(code, 0)
+        self.assertEqual(manifest["selected_seats"], ["astra"])
+        command = manifest["seats"][0]["command"]
+        self.assertEqual(command[0], "codex")
+        self.assertEqual(command[command.index("--model") + 1], "gpt-6.3-astra")
+        with self.assertRaises(panel.argparse.ArgumentTypeError):
+            panel.parse_seats("astra,opus")
+        with self.assertRaises(ValueError):
+            panel.validate_model("astra", "gpt-6.2-sol")
+
+    def test_astra_preflight_names_selected_seat(self):
+        for failure in [(1, "", ""), subprocess.TimeoutExpired("codex", 30)]:
+            with self.subTest(failure=failure), patch.object(panel, "execute", side_effect=[failure]):
+                with self.assertRaisesRegex(ValueError, "^astra: .*codex login"):
+                    panel.check_auth("astra", self.root, panel.DEFAULT_MODELS["astra"])
+
+    def test_tier_passes(self):
+        full = ["agy", "opus", "sol"]
+        for tier, first, second in (("small-low-risk", ["opus"], []),
+                                    ("medium", full, []), ("small-but-risky", full, []),
+                                    ("large", full, full), ("risky", full, full)):
+            plan = dict(tier=tier, correctness=first, maintainability=second,
+                        rationale="risk", escalation_triggers=[])
+            panel.validate_report(plan, "plan")
+            with self.assertRaises(ValueError):
+                panel.validate_report(dict(plan, maintainability=[] if second else full), "plan")
 
     def test_failed_seat_does_not_erase_other_reports(self):
         with patch.dict(os.environ, {"FAKE_FAIL": "sol"}):
@@ -284,9 +313,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((self.root / "output/manifest.json").read_bytes(), original)
 
     def test_rejects_invalid_panels_and_cross_family_models(self):
-        for seats in ([], ["sol", "sol"], ["auto"], ["grok"], ["opus", "sol", "agy", "sol"]):
+        for seats in ([], ["sol"], ["astra", "opus", "agy"], ["sol", "sol"], ["auto"], ["grok"], ["opus", "sol", "agy", "sol"]):
             with self.subTest(seats=seats), self.assertRaises(ValueError):
-                panel.validate_report({"correctness": seats, "maintainability": ["agy"],
+                panel.validate_report({"tier": "medium", "correctness": seats, "maintainability": [],
                                        "rationale": "risk", "escalation_triggers": []}, "plan")
         with self.assertRaises(ValueError):
             panel.validate_model("sol", "gpt-6.2-astra")

@@ -1,8 +1,8 @@
 ---
 name: review-gauntlet
 description: >-
-  Harden a branch with an Opus-sized review panel, Opus/Sol/agy subscription
-  CLIs, verified fixes, and two commit/push checkpoints. Use for review gauntlet
+  Harden a PR with tiered subscription CLI reviews and verified fixes.
+  Use for review gauntlet
   or explicit multi-model branch hardening, from any calling agent.
 ---
 
@@ -10,17 +10,32 @@ description: >-
 
 Follow [trusted agent execution](../_shared/trusted-agents.md) for all CLI and native agent launches, including before/after repository verification for phases expected to leave source unchanged.
 
-The calling agent is the lead. An **Opus planning agent** first sizes the panel;
-reviewers then use **Opus via `claude`**, **Sol via `codex`**, and **Gemini 4 Neon via
-`agy`**, through the user's subscriptions. A native subagent or API
-client cannot normally substitute for a selected CLI seat; exhausted usage
-limits permit the native-subagent fallback below. The lead reproduces findings,
-judges them, fixes root causes, and verifies the result.
+The calling agent leads, proves findings, fixes root causes and verifies each
+pass at a commit/push checkpoint. A failed gate stops advancement. Preserve
+artifacts and name the recovery action. Never invent findings or empty commits.
 
-Run two passes: correctness, then maintainability of the revised branch. Each
-ends with its own verified commit/push checkpoint. A failed gate stops
-advancement; preserve artifacts and name the recovery action. No findings is
-valid. Do not invent work or create empty commits.
+## Choose the review tier
+
+Accept `tier` and `implementer` as skill inputs. Check the actual change and
+record the effective tier. Use the highest applicable risk, even for short diffs.
+A localized risk fits small-but-risky. Broad or high-impact risk warrants risky.
+
+| Tier | Reviewers | Passes |
+| --- | --- | --- |
+| docs-only, small-low-risk | One opposite-family reviewer | One combined |
+| small-but-risky, medium | Opus, Sol, agy (Neon) | One combined |
+| large, risky | Opus, Sol, agy (Neon) | Correctness, then maintainability |
+
+For solo review, Claude implementers (including Opus, Fable and Sonnet) get
+Astra via `codex`. Astra and Sol implementers get Opus via `claude`. Determine
+who implemented the change independently of who invokes review. For unclear or
+unmapped implementers, promote to at least medium. Astra belongs to Sol's family and never fills Sol's seat.
+A combined pass covers both rubrics in the same packet and checkpoint.
+
+With an explicit tier, use the table directly. Otherwise run Opus sizing below.
+Planning or new evidence can promote a tier, never reduce its seats or passes.
+For extra seats, promote a solo tier to at least medium.
+Only the subscription CLIs or the documented exhaustion fallback can fill seats.
 
 ## Establish scope and readiness
 
@@ -53,7 +68,8 @@ log users in. Check subscription logins with:
 python3 ~/.agents/skills/review-gauntlet/scripts/review_panel.py doctor --seats opus
 ```
 
-Defaults: Opus, `gpt-6.2-sol`, and `gemini-4-neon-high` (Gemini 4 Neon, High effort).
+Check only the seats needed for this invocation. Defaults: Opus, `gpt-6.2-sol`, and `gemini-4-neon-high` (Gemini 4 Neon, High effort).
+Solo Astra defaults to `gpt-6.3-astra` via `--seats astra`.
 If a slug becomes unavailable,
 inspect the CLI's model catalog and explicitly choose an available model of the
 same family with the runner's model flags. Never silently use Auto or another
@@ -61,7 +77,7 @@ family. Record requested models and returned model metadata where available;
 a requested slug alone does not prove the actual serving model.
 
 Google/Gemini routing overrides, including ADC and enterprise switches, are
-removed only for agy children; Opus and Sol retain Google credentials for tools
+removed only for agy children; Opus, Sol and Astra retain Google credentials for tools
 and MCP servers.
 
 Both runners share the agy contract in `../_shared/agy_seat.py`. Failure diagnostics
@@ -89,7 +105,9 @@ replaced seat, keeping the planned reviewer count within the three-reviewer
 cap. Replacements occupy existing seats; they never add reviewers. Record the
 original seat,
 exhaustion evidence, actual replacement model, and replacement report path.
-Never label the replacement as Opus, Sol, or agy unless it actually is.
+Record the actual family. A replacement that violates a required family
+separation leaves the review degraded. Report the gap and do not merge.
+Never count Astra as Sol or label a replacement as the requested model.
 
 The lead performs this fallback outside the CLI runner. Preserve failed CLI
 manifests unchanged; a valid replacement report fulfills that seat in the lead's
@@ -109,7 +127,7 @@ Stop on ambiguity, access failure or mismatch.
 
 ## Ask Opus to size the reviews
 
-Before the first review, build a concise `planning-packet.md`: intent, acceptance
+When no tier is supplied, include the implementer and tier floors in a concise `planning-packet.md`: intent, acceptance
 criteria, branch/base/HEAD/merge-base SHAs, changed paths, diff stats, substantive
 file pointers, relevant architecture, risky boundaries, tests and prior gate
 results. Identify omitted context. Use file pointers instead of a source bundle; the planner investigates the
@@ -121,16 +139,11 @@ python3 ~/.agents/skills/review-gauntlet/scripts/review_panel.py plan \
 ```
 
 Read the planning report: Opus's `review.json`, or its documented native
-replacement report. It selects 1–3 distinct reviewers **for each pass**,
-with a rationale and escalation triggers. **Three reviewers per pass is a hard
-cap**, including escalations and native-subagent replacements. Review units
-reuse that panel; do not add auxiliary reviewers outside it. Use the smallest
-panel adequate for
-risk: a local mechanical change can use one reviewer; behavior across boundaries
-usually merits two independent model families; concurrency, persistence,
-security, broad changes, or weak tests can merit all three. The planner chooses
-on evidence, not line count alone. Honor an explicit user requirement to include
-all three. A planning call is not a substantive review seat.
+replacement report. Check its tier and seats against the table and
+implementer above. Correct a wrong solo family and raise any undersized plan
+before launch. Record why. A planning call does not count as a review.
+Three reviewers per pass is a hard cap including native replacements.
+Reuse the same panel across units without auxiliary reviewers.
 
 Ask Opus to consider packet size and any observed CLI latency in its rationale.
 For broad changes, it may recommend bounded, coherent review units. Give every
@@ -138,14 +151,13 @@ selected seat the same packet for each unit, record each unit's packet hash and
 reports, and cover all changed paths plus cross-unit interactions before the
 pass's checkpoint. Do not silently omit source or give one family less context.
 
-Follow the plan unless new evidence meets an escalation trigger. Expand the
-panel only up to three reviewers when risk grows or verification reveals a
-blind spot; record why. At three, investigate with the existing panel instead
-of adding reviewers. Do not
-expand merely to obtain consensus or shrink after a reviewer finds a defect.
+If new evidence raises risk after launch, record why and start the promoted
+tier’s passes with a fresh packet and full panel. Preserve prior findings and
+reply obligations. A solo report cannot fill a panel seat. Never expand for
+consensus or shrink after a reviewer finds a defect.
 If planning fails, use the native-subagent fallback for explicit usage
 exhaustion; otherwise retry once, then stop with the saved failure. Do not
-quietly skip planning or replace the planner with the lead.
+skip required planning or replace the planner with the lead.
 
 ## Independent reviews
 
@@ -175,7 +187,7 @@ refresh the brief and rerun every planned seat. Targeted retries apply only
 when the scope and source state are unchanged. Do not require unused providers
 to log in before planning.
 
-Use the seats selected by Opus (comma-separated; this example shows all three):
+Use the effective tier’s seats (comma-separated; this example shows all three):
 
 ```sh
 python3 ~/.agents/skills/review-gauntlet/scripts/review_panel.py run \
@@ -279,9 +291,9 @@ For each pass:
    post and reply, and save reply URLs in the ledger. Stop the pass as incomplete
    if any post or reply is missing or unverifiable.
 
-After the correctness checkpoint succeeds, create a **fresh packet** for the
+For two-pass tiers only, after the correctness checkpoint succeeds, create a **fresh packet** for the
 maintainability pass from the revised branch using the same pinned merge base.
-Review the full branch, including fixes, using Opus's planned seats and the
+Review the full branch, including fixes, using the full panel and the
 contract's maintainability rubric. Repeat review, verification, and checkpoint.
 If fixes change behavior, rerun the relevant correctness cases. Finish with no
 uncommitted changes in the target repository. Follow its issue-close and hub-
@@ -289,10 +301,10 @@ sync instructions using verified results and actual commit SHAs.
 
 ## Report
 
-Give planning and pass artifact paths, the planner's panel size rationale and
+Give tier, implementer, pass artifacts, planning evidence when applicable and
 any escalation, model/auth routes, all planned seat statuses, usage-limit
-substitutions, verified findings and dispositions, fixes, actual gates, both
-checkpoint SHAs and push verification results. State incomplete seats and
+substitutions, verified findings and dispositions, fixes, actual gates, each
+checkpoint SHA and push verification results. State incomplete seats and
 unresolved blockers plainly. Show final
 branch/status and whether local and remote HEAD agree. Never present a partial
 panel or failed gate as a completed gauntlet.

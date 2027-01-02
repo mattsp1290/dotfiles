@@ -5,7 +5,7 @@ import subprocess
 
 NEON_MODEL = r'gemini-4-neon(?:-[a-z0-9]+)*'
 MODEL_IDENTITY_NOTE = 'Reported identity unavailable; requested model is not independently verified'
-LOGIN_COMMANDS = {'opus': 'claude auth login', 'sol': 'codex login', 'agy': 'agy login'}
+LOGIN_COMMANDS = {'opus': 'claude auth login', 'sol': 'codex login', 'astra': 'codex login', 'agy': 'agy login'}
 AGY_EXCLUDE = {
     'AGY_ADC_AUTH', 'GOOGLE_APPLICATION_CREDENTIALS',
     'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_VERTEX_BASE_URL',
