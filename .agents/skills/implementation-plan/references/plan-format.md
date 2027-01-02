@@ -27,7 +27,7 @@ Use numeric prefixes so a filesystem listing preserves reading order. Scale the 
 - proposal/refinement coverage and the SHA-256 of the final reviewed packet; distinguish later local corrections from that snapshot;
 - the clearest relevant change model, such as target architecture, before/after control or data flow, configuration transition, or dependency transition;
 - risks, assumptions, unresolved decisions, and stop/go gates;
-- a document map with one-line purposes;
+- a document map with one-line purposes and a link to the handoff’s PR sequence;
 - when external requests exist, their canonical locations, owners, demonstrated/prospective consumers, affected work packages, blocking status, and exact unblock evidence, including any proposed new repository.
 
 Keep deliberation artifacts under `research/`: the shared brief, selection rubric and decision record, per-provider proposals, refinement packets/results, and finding dispositions. They are evidence, not numbered implementation work packages. Link the decision record from the overview; keep the numbered plan readable without replaying transcripts.
@@ -65,12 +65,44 @@ Create middle files around cohesive implementation work. Prefer architectural bo
 `NN-execution-handoff.md` must contain:
 
 - dependency-ordered work packages;
+- a short ordered list headed **Planned PRs (execution guidance, not requirements)**, followed by the implementation instructions below;
 - the files, symbols, interfaces, or schemas each package changes;
 - prerequisites and parallelization constraints;
 - verification commands or procedures for each package;
 - integration and regression gates;
 - a final definition of done;
 - deferred work and follow-up items.
+
+### Planned PRs
+
+Record the target repository’s integration branch beside the list. Substitute
+its actual name for `main` throughout the handoff if it differs.
+Use one row per coherent change in landing order, even for a single PR.
+Give each row a label (P1, P2, …), outcome, work-package links, dependencies,
+rough size and build/test commands. Keep requirements in the work packages.
+A package can span PRs and several related packages can land together.
+
+About 500 changed lines of the project's own code, including tests, is a rough
+guide. Never split just to hit a number. Each PR must build and pass tests on
+its base without later work. Keep a naturally coherent change together.
+Put vendored or third-party code in its own PR or a Git submodule. Record the
+upstream version or commit and keep local integration changes separate.
+
+### Implementation instructions to include in the handoff
+
+Once authorized, build, test and open one planned PR at a time. Inspect its
+actual diff and split oversized work at a coherent, independently passing
+boundary before review. Review and merge within existing permissions, then
+branch the next PR from updated `main`.
+
+Only while waiting on Matt or slow CI may you make a short stack, and only
+if the calling workflow permits it. Keep `$plan-pr-loop` sequential.
+Branch a child from its parent and target the parent branch so the PR shows
+only the child's changes. Merge parent fixes into children in order. Never
+rebase shared branches or force-push. Land bottom-up, only into `main`.
+After the parent lands, including by squash, fetch and normally merge updated
+`main` into the child, resolve conflicts, retarget the PR to `main` and push
+normally. Verify the child-only diff and rerun checks on the new base.
 
 ## Work-package content
 

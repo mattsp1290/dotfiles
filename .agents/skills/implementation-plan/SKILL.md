@@ -42,7 +42,7 @@ Record the base, rejected alternatives and reasons, useful ideas adopted, conver
 
 Where a cheap experiment can settle a disputed fact, run an isolated disposable probe and record its result. Do not add production implementation during planning. If a necessary experiment is unauthorized or unavailable, retain the assumption and a concrete validation gate.
 
-Write the numbered plan using [references/plan-format.md](references/plan-format.md): overview, cohesive implementation work files, and execution handoff. Specify types and boundaries before downstream logic. Sequence independently verifiable units. Include compatibility, migration, error/recovery, telemetry, rollout, and rollback as relevant to the target and confirmed context. Name exact commands and observable acceptance conditions. For cross-repository dependencies, read [references/cross-repository-requests.md](references/cross-repository-requests.md).
+Write the numbered plan using [references/plan-format.md](references/plan-format.md): overview, cohesive implementation work files, and execution handoff. Specify types and boundaries before downstream logic. Group independently verifiable units into a short, ordered PR sequence in the handoff. Include compatibility, migration, error/recovery, telemetry, rollout, and rollback as relevant to the target and confirmed context. Name exact commands and observable acceptance conditions. For cross-repository dependencies, read [references/cross-repository-requests.md](references/cross-repository-requests.md).
 
 ## 4. Refine constructively
 
@@ -52,7 +52,7 @@ Record findings and dispositions under `research/refinement/`. Verify claims in 
 
 ## 5. Verify and deliver
 
-- Every explicit outcome maps to a work package and observable acceptance criterion.
+- Every explicit outcome maps to a work package, planned PR and observable acceptance criterion. Check that each PR can land with passing builds and tests on its intended base.
 - Existing paths, symbols, claims, links, and dependencies resolve. Proposed paths name an existing parent or insertion point.
 - Overview, decisions, work order, contracts, and handoff agree after refinement. The overview links the decision record and identifies the final plan snapshot reviewed.
 - All three seats completed proposals and refinements through their CLIs or documented native-subagent replacements; material findings have evidence-backed dispositions. Distinguish proposed verification from experiments actually run.
