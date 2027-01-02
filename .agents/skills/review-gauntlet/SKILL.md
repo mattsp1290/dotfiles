@@ -42,9 +42,12 @@ Only the subscription CLIs or the documented exhaustion fallback can fill seats.
 Read applicable repository instructions and issue-tracking rules. Resolve the
 repository root, starting branch and HEAD. Set `BASE_REMOTE` and `HEAD_REMOTE`
 to `origin` by default. For GitHub PRs across forks, set them to the base
-and head repository remotes respectively. For the base branch, prefer the
-user's explicit base, then repository configuration (including `.ralph`), then
-the default branch of `BASE_REMOTE`. Require a non-default branch, clean index/worktree,
+and head repository remotes respectively. Find an open PR by head repository
+and branch before choosing a base. Use its actual base branch, including the
+immediate parent for a stacked PR. Stop on ambiguity or mismatch with an
+explicit base or intended parent. Without a PR, use the explicit base or
+planned parent, then repository configuration (including `.ralph`), then the
+default branch of `BASE_REMOTE`. Require a non-default branch, clean index/worktree,
 and a nonempty `BASE...HEAD` diff. Never switch branches, rebase, reset, or
 force-push during the gauntlet.
 
@@ -55,8 +58,11 @@ for all REST and GraphQL calls. Skip PR steps for non-GitHub repositories.
 
 Check push access to `HEAD_REMOTE` before spending review tokens: use the installed preflight
 skill if it targets that remote, otherwise verify `HEAD_REMOTE`, authentication, and push permission
-with the host's read-only access checks. Fetch `BASE_REMOTE` and pin the merge-base
-SHA. Record intent from the user request, commits, and PR description. Record
+with the host's read-only access checks. Fetch `BASE_REMOTE` and pin the base tip,
+merge base and head SHAs. For a stack, require the child to contain the
+parent tip. Otherwise return to implementation to merge parent fixes first.
+Size and review only the PR’s own merge-base-to-head diff. Use inherited
+code as context and run integration checks on the complete checkout. Record intent from the user request, commits, and PR description. Record
 the actual repository quality gates before running them.
 
 Create an invocation-specific artifact directory outside the repository, such
@@ -121,9 +127,37 @@ Before review, push the captured branch HEAD with the same checks as
 checkpoint step 6. Find an open PR matching both repositories,
 branch and base. Reuse it or, on confirmed absence, open one with
 `gh pr create --base BASE --head HEAD_REF --fill` (use `OWNER:BRANCH` for forks).
-Record its URL in the packet and ledger. Verify the open PR and its head SHA
-against the reviewed commit before each pass and before posting findings.
-Stop on ambiguity, access failure or mismatch.
+Record its URL in the packet and ledger. Recheck the open PR, both repositories,
+branches and pinned tips before each pass, posting findings and reporting
+completion. Advance the expected head only for verified pushes. Stop on
+ambiguity, access failure or mismatch and refresh scope before continuing.
+
+## Reuse after a clean merge or rebase
+
+For each completed review, retain the PR identity, tier, base branch and tip,
+merge base, verified final head, reports, comment ledger and this exact patch
+in the artifacts. Substitute the pinned SHAs and check command success.
+
+```sh
+git diff --binary --full-index --no-color --no-ext-diff --no-textconv --no-renames --ignore-submodules=none MERGE_BASE HEAD_SHA > own.patch
+```
+
+Before planning, if the same PR already passed the required tier and the only
+intervening operation was a documented conflict-free merge or rebase outside
+the gauntlet (including retargeting after a parent lands), run **one verifier
+check**. Re-pin the current scope, compare the old and new patches byte for
+byte with `cmp`, and confirm inherited contracts still hold. Run repository
+gates and verify applicable CI on the current target and head. Pending or
+failed checks block completion. Reconcile prior comments and replies,
+including outdated threads, and recheck remote pins. Record both revisions
+and evidence. If all checks pass, reuse the review without new panel calls.
+
+Conflicts require review of the resolutions even if patches match. For changed
+content or assumptions, give the required tier’s reviewers the changed hunks,
+affected interactions and prior scope as context. Preserve previous comment
+obligations. If the delta cannot be isolated or prior evidence is missing,
+review the full current PR diff. Never infer equivalence from a clean Git
+operation, filenames or patch ID alone.
 
 ## Ask Opus to size the reviews
 
@@ -165,7 +199,8 @@ Read [the review contract](references/review-contract.md). Build a concise
 UTF-8 `packet.md` orienting reviewers in the real checkout, containing:
 
 - Intent, acceptance criteria, pass rubric, applicable repository instructions,
-  branch/base/HEAD/merge-base SHAs, and exact scope.
+  branch/base/HEAD/merge-base SHAs, and exact scope. Include the planned PR
+  row, parent and deferred work when applicable.
 - Pinned diff command `git diff --find-renames MERGE_BASE HEAD`, changed-file
   list, and commit range.
 - File pointers to relevant callers, tests, schemas, and configuration; commands
@@ -293,7 +328,7 @@ For each pass:
 
 For two-pass tiers only, after the correctness checkpoint succeeds, create a **fresh packet** for the
 maintainability pass from the revised branch using the same pinned merge base.
-Review the full branch, including fixes, using the full panel and the
+Review the same PR scope, including fixes, using the full panel and the
 contract's maintainability rubric. Repeat review, verification, and checkpoint.
 If fixes change behavior, rerun the relevant correctness cases. Finish with no
 uncommitted changes in the target repository. Follow its issue-close and hub-
