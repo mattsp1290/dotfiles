@@ -23,25 +23,28 @@ from repository_state import repository_root, snapshot, verify, write_json
 
 
 SEATS = ("opus", "sol", "agy")
-DEFAULT_MODELS = {"opus": "opus", "sol": "gpt-6.2-sol", "agy": "gemini-4-neon-high"}
+SOLO_TIERS = ("docs-only", "small-low-risk")
+DOUBLE_TIERS = ("large", "risky")
+DEFAULT_MODELS = {"astra": "gpt-6.3-astra", "opus": "opus", "sol": "gpt-6.2-sol", "agy": "gemini-4-neon-high"}
 CHILDREN = set()
 CHILD_LOCK = threading.RLock()
 CANCELLED = threading.Event()
-PLAN_CONTRACT = """You are the Opus review planner. Size two review passes for
-the supplied branch: correctness and maintainability. Choose 1-3 distinct seats
-per pass from opus, sol, agy. Each seat uses its own subscription CLI.
-Three reviewers per pass is a hard cap during escalation too.
+PLAN_CONTRACT = """You are the Opus review planner. Select a tier for this PR.
+docs-only or small-low-risk: one combined review by astra for a Claude implementer,
+opus for Astra or Sol. If unsure or adding seats, promote to the full panel.
+small-but-risky or medium: one combined review by opus, sol, agy.
+large or risky: correctness then maintainability, both by opus, sol, agy.
+Honor any supplied minimum tier. Never substitute astra for sol.
 Retries and native-subagent replacements occupy existing seats, not extra seats.
 Review units reuse the panel; do not recommend auxiliary reviewers beyond it. Select
 the smallest adequate panel based on behavioral risk, boundaries, tests, and
-scope, not line count alone. One is valid for small mechanical work, two for
-cross-boundary behavior, three for high-risk or poorly tested work. Honor the
-user's explicit model requirements. A planning call does not count as a review.
+scope, not line count alone. A planning call does not count as a review.
 Consider packet size and observed CLI latency; recommend bounded coherent
 review units in your rationale when useful. All selected seats must review
 the same packet for each unit, with all paths and cross-unit interactions covered.
-Return ONLY JSON with keys correctness (array of seat names), maintainability
-(array of seat names), rationale (nonempty string explaining both choices),
+Return ONLY JSON with keys tier (exact name above), correctness (seat array
+for first or combined pass), maintainability (seat array, empty for one pass),
+rationale (nonempty string explaining risk and seats),
 escalation_triggers (array of concrete strings), and request_id (the exact
 REQUEST_ID supplied at the start of this request). Do not review or fix the code.
 Use the real checkout and any tools or probes needed to ground your decision.
@@ -117,35 +120,36 @@ def execute(command, cwd, timeout, stdin=None, seat=None):
 def check_auth(seat, repo, model):
     commands = {"opus": ["claude", "auth", "status"],
                 "sol": ["codex", "login", "status"]}
-    login = LOGIN_COMMANDS
+    auth_seat = "sol" if seat == "astra" else seat
     if seat == "agy":
         agy_preflight(lambda argv: execute(argv, repo, 30, seat=seat), model, repo)
         return {"seat": seat, "auth": "subscription", "status": "ready"}
     validate_repository_directory(repo)
     try:
-        code, stdout, stderr = execute(commands[seat], repo, 30, seat=seat)
+        code, stdout, stderr = execute(commands[auth_seat], repo, 30, seat=seat)
     except FileNotFoundError:
-        raise ValueError(missing_cli_error(seat, commands[seat][0], login[seat])) from None
+        raise ValueError(missing_cli_error(seat, commands[auth_seat][0], LOGIN_COMMANDS[auth_seat])) from None
     except subprocess.TimeoutExpired:
-        raise ValueError(preflight_error(seat, " ".join(commands[seat]), 124)) from None
+        raise ValueError(preflight_error(auth_seat, " ".join(commands[auth_seat]), 124)) from None
     if code:
-        raise ValueError(preflight_error(seat, " ".join(commands[seat]), code))
+        raise ValueError(preflight_error(auth_seat, " ".join(commands[auth_seat]), code))
     result = stdout + stderr
     if seat == "opus":
         auth = json.loads(stdout)
         if not isinstance(auth, dict):
             raise ValueError("opus: invalid authentication response")
         ok = auth.get("loggedIn") is True and auth.get("authMethod") == "claude.ai"
-    elif seat == "sol":
+    elif seat in ("sol", "astra"):
         ok = "logged in using chatgpt" in result.lower()
     if not ok:
-        raise ValueError(f"{seat}: subscription login required; run `{login[seat]}`")
+        raise ValueError(f"{seat}: subscription login required; run `{LOGIN_COMMANDS[auth_seat]}`")
     return {"seat": seat, "auth": "subscription", "status": "ready"}
 
 
 def validate_model(seat, model):
     patterns = {"opus": r"(?:opus|claude-opus-[a-z0-9.-]+)",
                 "sol": r"gpt-[0-9.]+-sol(?:-[a-z0-9-]+)?",
+                "astra": r"gpt-[0-9.]+-astra(?:-[a-z0-9-]+)?",
                 "agy": NEON_MODEL}
     if not re.fullmatch(patterns[seat], model):
         raise ValueError(f"{seat}: {model!r} is not an explicit model of the required family")
@@ -155,7 +159,7 @@ def command_for(seat, model, work):
     if seat == "opus":
         return ["claude", "--dangerously-skip-permissions", "-p", "--model", model, "--output-format", "json",
                 "--no-session-persistence"]
-    if seat == "sol":
+    if seat in ("sol", "astra"):
         return ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox",
                 "--model", model, "--ephemeral", "-c", 'forced_login_method="chatgpt"',
                 "-c", 'model_reasoning_effort="high"',
@@ -190,11 +194,20 @@ def validate_report(report, kind):
     if not isinstance(report, dict):
         raise ValueError("response must be a JSON object")
     if kind == "plan":
-        for phase in ("correctness", "maintainability"):
-            seats = report.get(phase)
-            if (not isinstance(seats, list) or not 1 <= len(seats) <= 3
-                    or any(s not in SEATS for s in seats) or len(set(seats)) != len(seats)):
-                raise ValueError(f"invalid {phase} panel")
+        tier = report.get("tier")
+        first = report.get("correctness")
+        second = report.get("maintainability")
+        if tier in SOLO_TIERS:
+            if first not in (["opus"], ["astra"]):
+                raise ValueError("invalid solo reviewer")
+        elif tier in ("small-but-risky", "medium", *DOUBLE_TIERS):
+            if not isinstance(first, list) or sorted(first, key=str) != sorted(SEATS):
+                raise ValueError("invalid first panel")
+        else:
+            raise ValueError("invalid review tier")
+        expected = SEATS if tier in DOUBLE_TIERS else ()
+        if not isinstance(second, list) or sorted(second, key=str) != sorted(expected):
+            raise ValueError("invalid maintainability panel")
         if not isinstance(report.get("rationale"), str) or not report["rationale"].strip():
             raise ValueError("planner omitted rationale")
         strings = report.get("escalation_triggers")
@@ -236,7 +249,7 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
         result["exit_code"] = code
         if code:
             raise ValueError(f"CLI exited {code}; inspect raw output")
-        if seat == "sol":
+        if seat in ("sol", "astra"):
             answer = (work / "answer.txt").read_text(encoding="utf-8")
         else:
             envelope = json.loads(stdout)
@@ -273,8 +286,10 @@ def review(seat, model, request, out, timeout, kind, request_id, repo):
 
 def parse_seats(value):
     seats = value.split(",")
+    if seats == ["astra"]:
+        return seats
     if not seats or any(s not in SEATS for s in seats) or len(set(seats)) != len(seats):
-        raise argparse.ArgumentTypeError("use distinct seats from opus,sol,agy")
+        raise argparse.ArgumentTypeError("use astra alone or distinct seats from opus,sol,agy")
     return seats
 
 
